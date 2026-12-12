@@ -9,6 +9,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.regex.Pattern;
@@ -78,9 +79,10 @@ final class Answers {
                    List<String> previousQuestions, boolean streamDraft) {}
     record Source(int number, String documentId, String title, String section, int page, int part, String excerpt,
                   @JsonInclude(JsonInclude.Include.NON_NULL) TextSearch.Range match) {}
-    private record Retrieval(List<Source> sources, Set<String> missingCodes, String previousCursor, String nextCursor) {
+    private record Retrieval(List<Source> sources, Set<String> missingCodes, String previousCursor, String nextCursor,
+                             String fallback) {
         Retrieval(List<Source> sources, Set<String> missingCodes) {
-            this(sources, missingCodes, null, null);
+            this(sources, missingCodes, null, null, null);
         }
     }
     private record PromptSource(int number, String title, String section, String text) {}
@@ -135,7 +137,7 @@ final class Answers {
             if (version.equals(store.indexVersion(workspace))) {
                 String previousCursor = offset == 0 ? null : cursorFor(offset - MAX_SOURCES, key);
                 String nextCursor = page.hasMore() ? cursorFor(offset + MAX_SOURCES, key) : null;
-                return new Retrieval(exactSources(page.matches(), criterion), Set.of(), previousCursor, nextCursor);
+                return new Retrieval(exactSources(page.matches(), criterion), Set.of(), previousCursor, nextCursor, null);
             }
             if (cursor != null) {
                 break;
@@ -184,7 +186,20 @@ final class Answers {
                 return new Retrieval(hits, Set.of());
             }
         }
-        var vector = embeddings.embedIfNeeded(workspace, question, () -> store.hasDocuments(workspace, documentIds));
+        Optional<float[]> vector;
+        try {
+            vector = embeddings.embedIfNeeded(workspace, question, () -> store.hasDocuments(workspace, documentIds));
+        } catch (QueryEmbeddings.Unavailable error) {
+            if (requestedCodes.isEmpty()) {
+                throw error;
+            }
+            return fallbackForCodes(workspace, documentIds, requestedCodes, "embeddingUnavailable");
+        } catch (ApiProblem problem) {
+            if (problem.status() != HttpStatus.TOO_MANY_REQUESTS || requestedCodes.isEmpty()) {
+                throw problem;
+            }
+            return fallbackForCodes(workspace, documentIds, requestedCodes, "embeddingBusy");
+        }
         if (vector.isEmpty()) {
             return new Retrieval(List.of(), requestedCodes);
         }
@@ -217,6 +232,13 @@ final class Answers {
             }
         }
         return new Retrieval(numbered(chosen), requiredCodes);
+    }
+
+    private Retrieval fallbackForCodes(String workspace, List<String> documentIds, Set<String> codes, String fallback) {
+        var missing = new LinkedHashSet<>(codes);
+        var originals = new ArrayList<ChromaStore.Match>(MAX_SOURCES);
+        coverOriginalCodes(workspace, documentIds, missing, originals);
+        return new Retrieval(numbered(originals), missing, null, null, fallback);
     }
 
     private void coverOriginalCodes(String workspace, List<String> documentIds, Set<String> missing,
@@ -281,6 +303,12 @@ final class Answers {
         var matchEvent = event("sources", found.sources());
         boolean empty = found.sources().isEmpty();
         String outcome = empty ? "insufficient" : "matched";
+        var completion = retrievalDone(outcome, found);
+        return empty ? Flux.just(matchEvent, event("replace", Map.of("text", NO_MATCHES)), completion)
+                : Flux.just(matchEvent, completion);
+    }
+
+    private ServerSentEvent<Object> retrievalDone(String outcome, Retrieval found) {
         var payload = new LinkedHashMap<String, Object>();
         payload.put("outcome", outcome);
         payload.put("cited", Set.of());
@@ -290,9 +318,10 @@ final class Answers {
         if (found.nextCursor() != null) {
             payload.put("nextCursor", found.nextCursor());
         }
-        var completion = event("done", payload);
-        return empty ? Flux.just(matchEvent, event("replace", Map.of("text", NO_MATCHES)), completion)
-                : Flux.just(matchEvent, completion);
+        if (found.fallback() != null) {
+            payload.put("fallback", found.fallback());
+        }
+        return event("done", payload);
     }
 
     private Flux<ServerSentEvent<Object>> answer(QuestionContext context, Retrieval found, boolean streamDraft) {
@@ -300,10 +329,13 @@ final class Answers {
         var matchEvent = event("sources", sources);
         if (!found.missingCodes().isEmpty()) {
             String message = "所选范围内找不到编号 " + String.join("、", found.missingCodes()) + " 的依据。";
-            return Flux.just(matchEvent, event("replace", Map.of("text", message)), done("insufficient", Set.of()));
+            return Flux.just(matchEvent, event("replace", Map.of("text", message)), retrievalDone("insufficient", found));
         }
         if (sources.isEmpty()) {
             return Flux.just(matchEvent, event("replace", Map.of("text", NO_EVIDENCE)), done("insufficient", Set.of()));
+        }
+        if (found.fallback() != null) {
+            return Flux.concat(Flux.just(matchEvent), originalExcerpts(sources, found.fallback()));
         }
         var response = inference.stream(() -> generate(context, sources, streamDraft))
                 .onErrorResume(Exception.class, error -> generationFallback(error, sources));

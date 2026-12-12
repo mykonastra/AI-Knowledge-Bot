@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -104,6 +105,53 @@ class AnswersTest {
         assertThat(result.get(1).data().toString()).contains("P1 故障", "十分钟内确认");
         assertThat(result.getLast().data().toString()).contains("outcome=matched");
         verify(embeddings).embed(anyString());
+    }
+
+    @Test
+    void anUnavailableEmbeddingModelCanStillReturnScopedOriginalsForAKnownCode() {
+        var documents = List.of("manual");
+        when(store.hasDocuments("github-101", documents)).thenReturn(true);
+        when(embeddings.embed(anyString())).thenThrow(new IllegalStateException("provider unavailable"));
+        when(store.findText("github-101", documents, TextSearch.anyCode(List.of("ops-317")), 16))
+                .thenReturn(List.of(new ChromaStore.Match("manual", "规程", "故障", 0, 1,
+                        "OPS-317 在 12 分钟内确认。", Double.NaN)));
+
+        var result = events("OPS-317 的确认时限是什么？", documents, Mode.ANSWER);
+
+        assertThat(result).extracting(ServerSentEvent::event).containsExactly("status", "sources", "replace", "done");
+        assertThat(result.get(2).data().toString()).contains("OPS-317 在 12 分钟内确认。[1]");
+        assertThat(result.getLast().data().toString())
+                .contains("outcome=excerpt", "cited=[1]", "fallback=embeddingUnavailable");
+        verify(store, never()).query(eq("github-101"), eq(documents), any(float[].class), eq(8));
+        verifyNoInteractions(chat);
+    }
+
+    @Test
+    void anOccupiedModelSlotCanStillSearchByCode() {
+        var documents = List.of("manual");
+        when(store.hasDocuments("github-101", documents)).thenReturn(true);
+        when(store.findText("github-101", documents, TextSearch.anyCode(List.of("ops-317")), 16))
+                .thenReturn(List.of(new ChromaStore.Match("manual", "规程", "故障", 0, 1,
+                        "OPS-317 登记处置状态。", Double.NaN)));
+
+        var result = inference.run(() -> events("查找 OPS-317 的登记原文", documents, Mode.SEARCH));
+
+        assertThat(result).extracting(ServerSentEvent::event).containsExactly("status", "sources", "done");
+        assertThat(result.getLast().data().toString())
+                .contains("outcome=matched", "fallback=embeddingBusy", "cited=[]");
+        verifyNoInteractions(embeddings, chat);
+    }
+
+    @Test
+    void aStorageFailureDoesNotGetReportedAsAnEmbeddingFallback() {
+        var documents = List.of("manual");
+        when(store.hasDocuments("github-101", documents)).thenThrow(new IllegalStateException("storage unavailable"));
+
+        var result = events("OPS-317 需要登记什么？", documents, Mode.ANSWER);
+
+        assertThat(result.getLast().event()).isEqualTo("failure");
+        verify(store, never()).findText(anyString(), eq(documents), anyString(), eq(16));
+        verifyNoInteractions(embeddings, chat);
     }
 
     @Test

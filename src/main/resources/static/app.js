@@ -893,6 +893,11 @@ function finishTurn(turn, outcome, label) {
 }
 
 function turnLabel(turn, outcome, fallback) {
+    if (fallback === 'embeddingBusy' || fallback === 'embeddingUnavailable') {
+        const status = fallback === 'embeddingBusy' ? '语义检索繁忙' : '语义检索暂不可用';
+        const label = { excerpt: '原文摘录', matched: '已按编号检索', insufficient: '编号资料不足' }[outcome];
+        return `${status} · ${label}`;
+    }
     if (fallback === 'modelBusy') return '模型繁忙 · 原文摘录';
     if (fallback === 'generationUnavailable') return '生成暂不可用 · 原文摘录';
     return {

@@ -28,6 +28,12 @@ final class QueryEmbeddings {
         this.inference = inference;
     }
 
+    static final class Unavailable extends IllegalStateException {
+        Unavailable(RuntimeException cause) {
+            super(cause.getMessage(), cause);
+        }
+    }
+
     Optional<float[]> embedIfNeeded(String workspace, String question, BooleanSupplier hasDocuments) {
         Key key = new Key(workspace, ChromaStore.sha256(question.getBytes(StandardCharsets.UTF_8)));
         var cached = cachedVector(key);
@@ -92,10 +98,17 @@ final class QueryEmbeddings {
     }
 
     private float[] embedAndCache(Key key, String question) {
-        // Qwen3 Embedding uses an instruction for queries and raw text for indexed passages.
-        float[] vector = model.embed("Instruct: Retrieve passages that answer the user's question\nQuery: " + question);
-        if (!ChromaStore.validVector(vector)) {
-            throw new IllegalStateException("Embedding model returned an invalid query vector");
+        float[] vector;
+        try {
+            // Qwen3 Embedding uses an instruction for queries and raw text for indexed passages.
+            vector = model.embed("Instruct: Retrieve passages that answer the user's question\nQuery: " + question);
+            if (!ChromaStore.validVector(vector)) {
+                throw new IllegalStateException("Embedding model returned an invalid query vector");
+            }
+        } catch (CancellationException exception) {
+            throw exception;
+        } catch (RuntimeException exception) {
+            throw new Unavailable(exception);
         }
         synchronized (cache) {
             cache.put(key, new Entry(vector, System.nanoTime() + TTL_NANOS));

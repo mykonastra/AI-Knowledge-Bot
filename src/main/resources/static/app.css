@@ -248,5 +248,9 @@ dialog p { color: var(--muted); overflow-wrap: anywhere; }
     #welcome-description { font-size: 12px; }
     .suggestion { font-size: 12px; gap: 5px; padding: 8px; }
     .suggestions { margin-top: 18px; }
+    .composer-area { min-width: 0; }
+    .composer-actions { flex-wrap: wrap; gap: 6px; }
+    .composer-actions .model { max-width: 100%; }
+    .composer-actions .button.send { min-width: 70px; margin-inline-start: auto; }
     .composer-caption .keyboard-hint { display: none; }
 }
