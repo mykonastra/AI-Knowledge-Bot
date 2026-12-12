@@ -10,6 +10,7 @@ import java.util.Map;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import org.springframework.beans.factory.annotation.Value;
@@ -71,7 +72,20 @@ final class KnowledgeController {
     record Session(boolean demoEnabled, boolean githubLogin, boolean privateAccess, String username, String model,
                    String csrfHeader, String csrfToken) {}
 
-    record Question(@NotBlank @Size(max = 500) String question, @Pattern(regexp = DOCUMENT_ID) String documentId) {}
+    record Question(@NotBlank @Size(max = 500) String question,
+                    @Pattern(regexp = DOCUMENT_ID) String documentId,
+                    @Size(max = DocumentLibrary.DOCUMENT_LIMIT) List<@NotNull @Pattern(regexp = DOCUMENT_ID) String> documentIds,
+                    @Pattern(regexp = "answer|search") String mode) {
+        List<String> selectedDocuments() {
+            if (documentId != null) {
+                if (documentIds != null && !documentIds.isEmpty()) {
+                    throw new ApiProblem(HttpStatus.BAD_REQUEST, "documentId 与 documentIds 只能指定其中一项。");
+                }
+                return List.of(documentId);
+            }
+            return documentIds == null ? List.of() : documentIds.stream().distinct().toList();
+        }
+    }
 
     @GetMapping("/api/session")
     Session session(Authentication authentication, CsrfToken csrf) {
@@ -114,7 +128,8 @@ final class KnowledgeController {
                                                       Authentication authentication) {
         String workspace = access.workspace(scope, authentication);
         return ResponseEntity.ok().header("X-Accel-Buffering", "no")
-                .body(answers.stream(workspace, question.question().strip(), question.documentId()));
+                .body(answers.stream(workspace, question.question().strip(), question.selectedDocuments(),
+                        "search".equals(question.mode())));
     }
 
     @GetMapping("/healthz")

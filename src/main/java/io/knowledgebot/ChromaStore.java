@@ -51,6 +51,13 @@ final class ChromaStore {
         return documents;
     }
 
+    boolean hasDocuments(String workspace, List<String> documentIds) {
+        JsonNode rows = postToCollection("/get", Map.of("where", searchScope(workspace, documentIds),
+                "limit", 1, "include", List.of("metadatas")));
+        JsonNode first = rows.path("metadatas").path(0);
+        return matchesSelection(first, workspace, documentIds);
+    }
+
     Optional<DocumentContent> content(String workspace, String docId) {
         JsonNode rows = postToCollection("/get", Map.of("where", scope(workspace, docId),
                 "limit", DocumentParser.MAX_CHUNKS, "include", List.of("documents", "metadatas")));
@@ -89,8 +96,8 @@ final class ChromaStore {
         postToCollection("/upsert", Map.of("ids", ids, "documents", texts, "metadatas", metadata, "embeddings", embeddings));
     }
 
-    List<Match> query(String workspace, String docId, float[] embedding, int topK) {
-        JsonNode response = postToCollection("/query", Map.of("where", scope(workspace, docId),
+    List<Match> query(String workspace, List<String> documentIds, float[] embedding, int topK) {
+        JsonNode response = postToCollection("/query", Map.of("where", searchScope(workspace, documentIds),
                 "n_results", topK, "query_embeddings", List.of(embedding), "include", List.of("metadatas", "documents", "distances")));
         JsonNode metadata = response.path("metadatas").path(0);
         JsonNode texts = response.path("documents").path(0);
@@ -100,7 +107,7 @@ final class ChromaStore {
             JsonNode row = metadata.path(index);
             double distance = distances.path(index).asDouble(Double.POSITIVE_INFINITY);
             String text = texts.path(index).asText("");
-            if (belongsTo(row, workspace, docId) && Double.isFinite(distance) && !text.isBlank()) {
+            if (matchesSelection(row, workspace, documentIds) && Double.isFinite(distance) && !text.isBlank()) {
                 matches.add(new Match(row.path("document_id").asText(), row.path("title").asText(),
                         row.path("section").asText(), row.path("page").asInt(), row.path("part").asInt(), text, distance));
             }
@@ -122,6 +129,19 @@ final class ChromaStore {
             return Map.of("workspace", workspace);
         }
         return Map.of("$and", List.of(Map.of("workspace", workspace), Map.of("document_id", docId)));
+    }
+
+    private Map<String, Object> searchScope(String workspace, List<String> documentIds) {
+        if (documentIds.size() <= 1) {
+            return scope(workspace, documentIds.isEmpty() ? null : documentIds.getFirst());
+        }
+        return Map.of("$and", List.of(Map.of("workspace", workspace), Map.of("document_id", Map.of("$in", documentIds))));
+    }
+
+    private boolean matchesSelection(JsonNode metadata, String workspace, List<String> documentIds) {
+        String documentId = metadata.path("document_id").asText();
+        return workspace.equals(metadata.path("workspace").asText()) && !documentId.isEmpty()
+                && (documentIds.isEmpty() || documentIds.contains(documentId));
     }
 
     private boolean belongsTo(JsonNode metadata, String workspace, String docId) {

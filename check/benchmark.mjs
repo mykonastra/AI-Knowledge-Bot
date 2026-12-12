@@ -9,6 +9,8 @@ const scenario = [
 ];
 const rounds = Number(process.argv[3] ?? '1');
 assert.ok(Number.isInteger(rounds) && rounds >= 1 && rounds <= 8, '轮数须为 1–8。');
+const mode = process.argv[4] ?? 'answer';
+assert.ok(['answer', 'search'].includes(mode), '模式须为 answer 或 search。');
 
 const sessionResponse = await fetch(new URL('/api/session', origin));
 assert.equal(sessionResponse.status, 200);
@@ -27,7 +29,7 @@ async function measure(question) {
             'Content-Type': 'application/json',
             Accept: 'text/event-stream',
         },
-        body: JSON.stringify({ question }),
+        body: JSON.stringify(mode === 'search' ? { question, mode } : { question }),
         signal: AbortSignal.timeout(175_000),
     });
     assert.equal(response.status, 200);
@@ -61,12 +63,16 @@ async function measure(question) {
         await reader.cancel().catch(() => {});
     }
     assert.ok(doneMs !== null, '没有收到答复结束事件。');
+    if (mode === 'search') {
+        assert.equal(outcome, 'matched');
+        assert.equal(firstTokenMs, null);
+    }
     return { sourcesMs, firstTokenMs, doneMs, outcome };
 }
 
 for (let round = 1; round <= rounds; round++) {
     for (const [name, question] of scenario) {
-        const sample = { round, name, ...await measure(question) };
+        const sample = { round, mode, name, ...await measure(question) };
         console.log(JSON.stringify(sample));
     }
 }

@@ -22,7 +22,8 @@ assert.equal(list.status, 200);
 const documents = await list.json();
 assert.equal(documents.length, 4);
 const release = documents.find(doc => doc.title === '版本发布规范.md');
-assert.ok(release);
+const rollback = documents.find(doc => doc.title === '回滚与恢复手册.md');
+assert.ok(release && rollback);
 const reader = await request(`/api/workspaces/demo/documents/${release.id}/content`);
 assert.equal(reader.status, 200);
 assert.match(reader.headers.get('cache-control'), /no-store/);
@@ -32,10 +33,10 @@ assert.deepEqual(passages.map(passage => passage.part), Array.from({ length: rel
 assert.ok(passages.some(passage => passage.section === '常规发布窗口' && passage.text.includes('14:00')));
 assert.equal((await request(`/api/workspaces/private/documents/${release.id}/content`)).status, 401);
 
-function ask(question, documentId, includeCsrf = true) {
+function ask(question, selection = {}, includeCsrf = true) {
     const headers = { Cookie: cookie, 'Content-Type': 'application/json', Accept: 'text/event-stream' };
     if (includeCsrf) headers[session.csrfHeader] = session.csrfToken;
-    return request('/api/workspaces/demo/ask', { method: 'POST', headers, body: JSON.stringify({ question, documentId }) });
+    return request('/api/workspaces/demo/ask', { method: 'POST', headers, body: JSON.stringify({ question, ...selection }) });
 }
 
 async function events(response) {
@@ -53,9 +54,9 @@ async function events(response) {
     return result;
 }
 
-assert.equal((await ask('P1 需要多久确认？', null, false)).status, 403);
+assert.equal((await ask('P1 需要多久确认？', {}, false)).status, 403);
 
-const p1 = await events(await ask('P1 故障需要在多久内确认，多久同步一次进展？', null));
+const p1 = await events(await ask('P1 故障需要在多久内确认，多久同步一次进展？'));
 const p1Tokens = p1.filter(event => event.name === 'token');
 const p1Text = p1.findLast(event => event.name === 'replace')?.data.text ?? p1Tokens.map(event => event.data.text).join('');
 assert.ok(p1Tokens.length > 1, '应收到多个 token 事件。');
@@ -67,7 +68,7 @@ assert.ok(p1.at(-1).data.cited.some(number =>
         && source.title === '生产故障分级.md' && source.section === 'P1 故障响应')));
 console.log(`通用检索与引用通过（${p1Tokens.length} 个 token 事件）`);
 
-const scoped = await events(await ask('常规生产发布窗口是什么时候？', release.id));
+const scoped = await events(await ask('常规生产发布窗口是什么时候？', { documentId: release.id }));
 const scopedSources = scoped.find(event => event.name === 'sources').data;
 assert.ok(scopedSources.length > 0 && scopedSources.every(source => source.documentId === release.id));
 assert.equal(scoped.at(-1).data.outcome, 'answered');
@@ -79,7 +80,40 @@ assert.match(releaseText, /14[:：]00/);
 assert.match(releaseText, /16[:：]00/);
 console.log('指定文档检索与发布窗口回答通过');
 
-const unrelated = await events(await ask('土星环的主要化学成分是什么？', null));
+const searchQuestion = '常规生产发布窗口是什么时候，触发应用回滚的错误率条件是什么？';
+const search = await events(await ask(searchQuestion, { documentIds: [release.id, rollback.id], mode: 'search' }));
+assert.deepEqual(search.map(event => event.name), ['status', 'sources', 'done']);
+assert.equal(search.at(-1).data.outcome, 'matched');
+assert.deepEqual(search.at(-1).data.cited, []);
+assert.deepEqual(new Set(search[1].data.map(source => source.documentId)), new Set([release.id, rollback.id]));
+assert.ok(search[1].data.some(source => source.excerpt.includes('14:00')));
+assert.ok(search[1].data.some(source => source.excerpt.includes('2%')));
+
+const absent = await events(await ask(searchQuestion,
+    { documentIds: ['e'.repeat(64), 'f'.repeat(64)], mode: 'search' }));
+assert.equal(absent.at(-1).data.outcome, 'insufficient');
+assert.deepEqual(absent[1].data, []);
+assert.equal((await ask(searchQuestion, { documentId: release.id, documentIds: [rollback.id] })).status, 400);
+
+const compound = await events(await ask('P1 故障响应时限和复盘要求分别是什么？', { mode: 'search' }));
+const compoundSections = compound[1].data.map(source => source.section);
+assert.ok(compoundSections.includes('P1 故障响应') && compoundSections.includes('复盘'), JSON.stringify(compoundSections));
+assert.ok(!compoundSections.some(heading => heading.includes('P2')));
+console.log('多文档原文检索、范围切换及 P1 复盘小节回归通过');
+
+const unrelated = await events(await ask('土星环的主要化学成分是什么？'));
 assert.equal(unrelated.at(-1).data.outcome, 'insufficient');
 assert.equal(unrelated.filter(event => event.name === 'token').length, 0, '缺少证据时不应调生成模型。');
 console.log('无证据拒答、文档阅读、CSRF 和匿名私有访问检查通过');
+
+for (let batch = 0; batch < 5; batch++) {
+    await Promise.all(Array.from({ length: 8 }, async () => {
+        const response = await ask(searchQuestion, { documentIds: [release.id, rollback.id], mode: 'search' });
+        assert.equal(response.status, 200);
+        assert.match(response.headers.get('content-type'), /^text\/event-stream/);
+        assert.match(response.headers.get('cache-control'), /no-store/);
+        const text = await response.text();
+        assert.match(text, /"outcome":"matched"|正在处理请求/);
+    }));
+}
+console.log('同一会话并发请求的 SSE 响应通过');

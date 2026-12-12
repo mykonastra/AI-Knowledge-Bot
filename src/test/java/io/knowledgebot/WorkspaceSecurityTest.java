@@ -117,6 +117,40 @@ class WorkspaceSecurityTest {
         verifyNoInteractions(answers);
     }
 
+    @Test
+    void multiDocumentRequestsUseTheAuthenticatedWorkspaceAndPreserveLegacySingleSelection() throws Exception {
+        String first = "a".repeat(64);
+        String second = "b".repeat(64);
+        String selection = """
+                {"question":" 有哪些规定？ ", "documentIds":["%s","%s","%s"], "mode":"search"}
+                """.formatted(first, second, first);
+        mvc.perform(post("/api/workspaces/private/ask").with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content(selection)).andExpect(status().isUnauthorized());
+        mvc.perform(post("/api/workspaces/private/ask?owner=202").with(github(101)).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content(selection)).andExpect(status().isOk());
+        verify(answers).stream("github-101", "有哪些规定？", List.of(first, second), true);
+        mvc.perform(post("/api/workspaces/demo/ask").with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"question\":\"几点？\",\"documentId\":\"" + first + "\"}")).andExpect(status().isOk());
+        verify(answers).stream("demo", "几点？", List.of(first), false);
+    }
+
+    @Test
+    void rejectsAmbiguousOrMalformedSelectionsBeforeQuerying() throws Exception {
+        String id = "a".repeat(64);
+        var invalid = List.of(
+                "\"documentId\":\"%s\",\"documentIds\":[\"%s\"]".formatted(id, id),
+                "\"documentIds\":[null]",
+                "\"documentIds\":[\"invalid\"]",
+                "\"documentIds\":[" + ("\"" + id + "\",").repeat(30) + "\"" + id + "\"]",
+                "\"mode\":\"unknown\"");
+        for (String arguments : invalid) {
+            mvc.perform(post("/api/workspaces/demo/ask").with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"question\":\"几点？\"," + arguments + "}"))
+                    .andExpect(status().isBadRequest());
+        }
+        verifyNoInteractions(answers);
+    }
+
     private RequestPostProcessor github(long id) {
         return oauth2Login().clientRegistration(clients.findByRegistrationId("github"))
                 .attributes(attributes -> { attributes.put("id", id); attributes.put("login", "same-display-name"); });

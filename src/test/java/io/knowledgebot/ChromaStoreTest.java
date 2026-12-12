@@ -4,6 +4,8 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -17,6 +19,58 @@ import static org.assertj.core.api.Assertions.assertThat;
 class ChromaStoreTest {
     private static final String OLD = "11111111-1111-1111-1111-111111111111";
     private static final String RESTORED = "22222222-2222-2222-2222-222222222222";
+
+    @Test
+    void selectedDocumentsAreFilteredAtTheStoreAndCheckedBeforeReturningSources() throws IOException {
+        var filters = new CopyOnWriteArrayList<String>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (path.endsWith("/collections")) {
+                json(exchange, 200, "{\"id\":\"" + OLD + "\"}");
+            } else if (path.endsWith("/get")) {
+                filters.add(body);
+                json(exchange, 200, "{\"metadatas\":[{\"workspace\":\"github-202\",\"document_id\":\"doc-b\"}]}");
+            } else if (path.endsWith("/query")) {
+                filters.add(body);
+                json(exchange, 200, """
+                        {
+                          "documents":[["第一份", "他人文档", "未选文档", "第二份"]],
+                          "metadatas":[[
+                            {"workspace":"github-101","document_id":"doc-a","part":1},
+                            {"workspace":"github-202","document_id":"doc-b","part":1},
+                            {"workspace":"github-101","document_id":"doc-c","part":1},
+                            {"workspace":"github-101","document_id":"doc-b","part":2}
+                          ]],
+                          "distances":[[0.1,0.1,0.1,0.2]]
+                        }
+                        """);
+            } else {
+                json(exchange, 500, "{}");
+            }
+        });
+        server.start();
+        try {
+            URI endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            var settings = new KnowledgeSettings(endpoint, false, 0.51, endpoint,
+                    new KnowledgeSettings.OAuth(false, null, null, null));
+            var store = new ChromaStore(settings, "test-embeddings");
+            var selection = List.of("doc-a", "doc-b");
+            assertThat(store.hasDocuments("github-101", selection)).isFalse();
+            assertThat(store.query("github-101", selection, new float[]{1f}, 4)).extracting(ChromaStore.Match::text)
+                    .containsExactly("第一份", "第二份");
+            var json = new ObjectMapper();
+            var where = json.readTree("""
+                    {"$and":[{"workspace":"github-101"},{"document_id":{"$in":["doc-a","doc-b"]}}]}
+                    """);
+            assertThat(filters).hasSize(2);
+            assertThat(json.readTree(filters.getFirst()).path("where")).isEqualTo(where);
+            assertThat(json.readTree(filters.getLast()).path("where")).isEqualTo(where);
+        } finally {
+            server.stop(0);
+        }
+    }
 
     @Test
     void readerRefreshesARestoredCollectionAndKeepsWorkspaceFiltering() throws IOException {

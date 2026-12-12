@@ -13,6 +13,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
 import org.springframework.web.method.annotation.HandlerMethodValidationException;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
@@ -30,12 +31,17 @@ class ApiErrors {
             HttpMessageNotReadableException.class, MissingServletRequestParameterException.class,
             MissingServletRequestPartException.class})
     ResponseEntity<Map<String, String>> invalidRequest(Exception exception) {
-        return response(HttpStatus.BAD_REQUEST, "请求参数有误。问题须包含 1–500 个字符。");
+        return response(HttpStatus.BAD_REQUEST, "请求参数有误，请检查问题、文档范围或检索模式。");
     }
 
     @ExceptionHandler(MaxUploadSizeExceededException.class)
     ResponseEntity<Map<String, String>> tooLarge() {
         return response(HttpStatus.PAYLOAD_TOO_LARGE, "单份文档最多 6 MB。");
+    }
+
+    @ExceptionHandler(AsyncRequestNotUsableException.class)
+    void closedStream() {
+        // A closed client connection cannot accept an error body.
     }
 
     @ExceptionHandler({RuntimeException.class, IOException.class})

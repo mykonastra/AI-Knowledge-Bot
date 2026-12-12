@@ -1,6 +1,7 @@
 const byId = id => document.getElementById(id);
 const ui = {
     question: byId('question'), form: byId('ask-form'), send: byId('ask'), stop: byId('stop'),
+    mode: byId('lookup-mode'),
     thread: byId('thread'), turns: byId('turns'), sources: byId('sources'), welcome: byId('welcome'),
     list: byId('document-list'), file: byId('file'), count: byId('document-count'),
     upload: byId('upload'), libraryStatus: byId('library-status'), reachability: byId('reachability'),
@@ -9,7 +10,7 @@ const ui = {
     readerTitle: byId('reader-title'), readerStatus: byId('reader-status'), readerParts: byId('reader-parts')
 };
 const state = {
-    session: null, scope: null, documentId: null, documents: [], turns: [], active: null,
+    session: null, scope: null, documentIds: new Set(), documents: [], turns: [], active: null,
     sourceTurn: null, reader: null, loading: false, writing: false, listVersion: 0
 };
 
@@ -70,11 +71,17 @@ function visibleScope() {
 
 function updateComposer() {
     const ready = visibleScope() && state.documents.length > 0 && !state.loading && !state.writing;
+    const searching = ui.mode.value === 'search';
     ui.question.disabled = !ready;
-    ui.question.placeholder = ready ? '输入你想核对的问题…' : '文档就绪后可开始提问';
+    ui.question.placeholder = ready
+        ? (searching ? '输入想在原文中查找的内容…' : '输入你想核对的问题…') : '文档就绪后可开始检索';
     ui.send.disabled = !ready || !ui.question.value.trim() || !!state.active;
     ui.send.hidden = !!state.active;
     ui.stop.hidden = !state.active;
+    ui.stop.textContent = searching ? '停止检索' : '停止生成';
+    ui.mode.disabled = !ready || !!state.active;
+    byId('send-label').textContent = searching ? '检索' : '发送';
+    byId('model').classList.toggle('mode-hidden', searching);
     byId('character-count').textContent = `${ui.question.value.length} / 500`;
     byId('reset-chat').disabled = state.turns.length === 0;
     ui.upload.disabled = state.writing || state.loading || !!state.active;
@@ -84,7 +91,9 @@ function updateWelcome() {
     const isPrivate = state.scope === 'private';
     const signedIn = state.session?.privateAccess;
     byId('active-scope').textContent = isPrivate ? '私有空间' : state.scope === 'demo' ? '公开演示' : '知识库问答';
-    byId('active-document').textContent = state.documents.find(doc => doc.id === state.documentId)?.title ?? '全部文档';
+    const selected = state.documentIds.size;
+    const onlyTitle = state.documents.find(doc => state.documentIds.has(doc.id))?.title;
+    byId('active-document').textContent = selected > 1 ? '已选 ' + selected + ' 份文档' : onlyTitle ?? '全部文档';
     byId('context-label').textContent = isPrivate ? '仅当前账号可访问' : '发布与应急运维';
     byId('welcome-title').textContent = isPrivate && !signedIn ? '进入私有知识空间' : '从资料中找到答案';
     if (!state.session) {
@@ -92,7 +101,7 @@ function updateWelcome() {
     } else if (!isPrivate) {
         byId('welcome-description').textContent = '查询版本发布、生产值班和故障处理流程。回答会附上引用，右侧可以核对文档原文。';
     } else if (signedIn && state.documents.length > 0) {
-        byId('welcome-description').textContent = '选择一份文档或检索整个空间。提问后可点开引用，核对对应页码或文档小节。';
+        byId('welcome-description').textContent = '可在多份文档中提问或直接检索原文。点开引用可核对对应页码或小节。';
     } else if (signedIn) {
         byId('welcome-description').textContent = '从左侧上传第一份 Markdown、TXT 或含文本层的 PDF。索引完成后即可提问。';
     } else {
@@ -100,7 +109,7 @@ function updateWelcome() {
             ? '请用已获授权的 GitHub 账号登录，然后上传文档并提问。' : '此部署尚未配置 GitHub 登录。';
     }
     byId('welcome-login').hidden = !isPrivate || signedIn || !state.session?.githubLogin;
-    byId('suggestions').hidden = state.scope !== 'demo' || state.documents.length === 0 || !!state.documentId;
+    byId('suggestions').hidden = state.scope !== 'demo' || state.documents.length === 0 || selected > 0;
     ui.welcome.hidden = state.turns.length > 0;
     ui.turns.hidden = state.turns.length === 0;
 }
@@ -117,8 +126,8 @@ function renderLibrary() {
         : state.scope === 'demo' ? '示例资料为虚构的团队手册。'
         : '可批量上传 Markdown、TXT 和 PDF，单份最多 6 MB。';
     ui.filter.hidden = state.documents.length < 2;
+    byId('document-scope-hint').hidden = state.documents.length < 2;
     renderDocuments();
-    updateWelcome();
     updateComposer();
 }
 
@@ -126,37 +135,55 @@ function renderDocuments() {
     const query = ui.filter.hidden ? '' : ui.filter.value.trim().toLocaleLowerCase();
     const filtered = state.documents.filter(doc => doc.title.toLocaleLowerCase().includes(query));
     ui.list.replaceChildren();
-    if (state.documents.length) ui.list.append(documentRow(null, '检索全部文档'));
-    for (const doc of filtered) ui.list.append(documentRow(doc, doc.title));
+    if (state.documents.length) {
+        const all = create('li', 'document-item');
+        const reset = create('button', 'document-select document-all', '检索全部文档');
+        reset.type = 'button';
+        reset.addEventListener('click', () => {
+            state.documentIds.clear();
+            renderSelection();
+        });
+        all.append(reset);
+        ui.list.append(all);
+    }
+    for (const doc of filtered) ui.list.append(documentRow(doc));
     byId('document-empty').hidden = !query || filtered.length > 0;
+    renderSelection();
 }
 
-function documentRow(doc, label) {
-    const id = doc?.id ?? null;
-    const selected = id === state.documentId;
-    const row = create('li', selected ? 'document-item active' : 'document-item');
-    const button = create('button', 'document-select');
-    button.type = 'button';
-    button.title = doc ? `${doc.title}（${doc.chunks} 段）` : label;
-    button.setAttribute('aria-pressed', String(selected));
-    const icon = create('span', 'file-icon');
-    icon.setAttribute('aria-hidden', 'true');
-    button.append(icon, create('span', 'file-name', label));
-    button.addEventListener('click', () => {
-        state.documentId = id;
-        renderLibrary();
-        ui.list.querySelector('[aria-pressed="true"]')?.focus();
-    });
-    row.append(button);
-    if (doc) {
-        const preview = create('button', 'document-preview', '≡');
-        preview.type = 'button';
-        preview.setAttribute('aria-label', `查看文档 ${doc.title}`);
-        preview.title = '查看文档';
-        preview.addEventListener('click', () => void openReader(doc.id, doc.title, null, preview));
-        row.append(preview);
+function renderSelection() {
+    const reset = ui.list.querySelector('.document-all');
+    if (reset) {
+        reset.setAttribute('aria-pressed', String(state.documentIds.size === 0));
+        reset.parentElement.classList.toggle('active', state.documentIds.size === 0);
     }
-    if (doc && state.scope === 'private') {
+    for (const checkbox of ui.list.querySelectorAll('.document-checkbox')) {
+        checkbox.checked = state.documentIds.has(checkbox.value);
+        checkbox.closest('.document-item').classList.toggle('active', checkbox.checked);
+    }
+    updateWelcome();
+}
+
+function documentRow(doc) {
+    const row = create('li', 'document-item');
+    const label = create('label', 'document-select');
+    const checkbox = create('input', 'document-checkbox');
+    checkbox.type = 'checkbox';
+    checkbox.value = doc.id;
+    checkbox.addEventListener('change', () => {
+        if (checkbox.checked) state.documentIds.add(doc.id);
+        else state.documentIds.delete(doc.id);
+        renderSelection();
+    });
+    label.title = `${doc.title}（${doc.chunks} 段）`;
+    label.append(checkbox, create('span', 'file-name', doc.title));
+    const preview = create('button', 'document-preview', '≡');
+    preview.type = 'button';
+    preview.setAttribute('aria-label', `查看文档 ${doc.title}`);
+    preview.title = '查看文档';
+    preview.addEventListener('click', () => void openReader(doc.id, doc.title, null, preview));
+    row.append(label, preview);
+    if (state.scope === 'private') {
         const remove = create('button', 'document-delete', '×');
         remove.type = 'button';
         remove.setAttribute('aria-label', `删除 ${doc.title}`);
@@ -171,17 +198,19 @@ async function loadDocuments() {
     if (!visibleScope()) {
         state.loading = false;
         renderLibrary();
-        return;
+        return false;
     }
     state.loading = true;
     renderLibrary();
     try {
         const documents = await (await requests(endpoint('documents'))).json();
-        if (version !== state.listVersion) return;
+        if (version !== state.listVersion) return false;
         state.documents = documents;
-        if (!documents.some(doc => doc.id === state.documentId)) state.documentId = null;
+        state.documentIds = new Set(documents.filter(doc => state.documentIds.has(doc.id)).map(doc => doc.id));
+        return true;
     } catch (error) {
         if (version === state.listVersion) libraryMessage(error.message, true);
+        return false;
     } finally {
         if (version === state.listVersion) {
             state.loading = false;
@@ -204,7 +233,7 @@ function clearTurns() {
 function selectWorkspace(scope) {
     if (state.scope === scope || state.writing) return;
     state.scope = scope;
-    state.documentId = null;
+    state.documentIds.clear();
     state.documents = [];
     ui.question.value = '';
     ui.filter.value = '';
@@ -237,16 +266,16 @@ async function start() {
     }
 }
 
-function appendTurn(question) {
+function appendTurn(question, mode) {
     const row = create('article', 'turn');
     const header = create('div', 'answer-header');
     const status = create('span', 'answer-status', '检索中');
     const mark = create('span', 'answer-mark', '知');
     mark.setAttribute('aria-hidden', 'true');
-    header.append(mark, create('strong', null, '知识库回答'), status);
+    header.append(mark, create('strong', null, mode === 'search' ? '原文检索' : '知识库回答'), status);
     const content = create('div', 'answer-content');
     const actions = create('div', 'turn-actions');
-    const evidenceButton = create('button', 'button outline', '查看本轮依据');
+    const evidenceButton = create('button', 'button outline', mode === 'search' ? '查看命中原文' : '查看本轮依据');
     evidenceButton.type = 'button';
     evidenceButton.hidden = true;
     const exportButton = create('button', 'button outline', '导出本轮');
@@ -255,7 +284,7 @@ function appendTurn(question) {
     actions.append(evidenceButton, exportButton);
     row.append(create('div', 'user-message', question), header, content, actions);
     ui.turns.append(row);
-    const turn = { row, question, status, content, evidenceButton, exportButton, text: '', sources: [], cited: [], final: false };
+    const turn = { row, question, mode, status, content, evidenceButton, exportButton, text: '', sources: [], cited: [], final: false };
     evidenceButton.addEventListener('click', () => setEvidence(turn, turn.cited[0] ?? 1, true));
     exportButton.addEventListener('click', () => exportTurn(turn));
     state.turns.push(turn);
@@ -265,6 +294,20 @@ function appendTurn(question) {
 }
 
 function showAnswer(turn) {
+    if (turn.status.dataset.outcome === 'matched') {
+        const matches = create('ul', 'lookup-matches');
+        for (const source of turn.sources) {
+            const item = create('li', 'lookup-result');
+            const link = create('button', 'lookup-location', source.title);
+            link.type = 'button';
+            link.addEventListener('click', () => void openReader(source.documentId, source.title, source.part, link));
+            item.append(link, create('span', 'source-place', passageLocation(source)),
+                create('p', 'source-excerpt', source.excerpt));
+            matches.append(item);
+        }
+        turn.content.replaceChildren(matches);
+        return;
+    }
     if (!turn.final || !turn.cited.length) {
         turn.content.textContent = turn.text;
         return;
@@ -302,6 +345,8 @@ function setEvidence(turn, requestedNumber, focus = false) {
         tip.textContent = '提问后可以在这里查看检索到的片段，并核对回答中的引用。';
     } else if (!sources.length) {
         tip.textContent = turn.final ? '本轮没有可引用的文档片段。' : '正在检索与问题相关的文档片段。';
+    } else if (turn.mode === 'search') {
+        tip.textContent = '展开命中片段，或跳转到文档中的对应位置。';
     } else {
         tip.textContent = '点击片段标题查看原文。编号与回答中的引用对应。';
     }
@@ -390,13 +435,15 @@ async function openReader(id, title, part, origin) {
 }
 
 function exportTurn(turn) {
-    const references = turn.sources.filter(source => turn.cited.includes(source.number))
+    const searching = turn.mode === 'search';
+    const references = turn.sources.filter(source => searching || turn.cited.includes(source.number))
         .map(source => `[${source.number}] ${source.title}（${passageLocation(source)}）\n${source.excerpt}`);
-    const text = ['问题', turn.question, '', '回答', turn.text, '', '引用', ...references].join('\n');
+    const text = (searching ? ['检索词', turn.question, '', '命中原文', ...references]
+        : ['问题', turn.question, '', '回答', turn.text, '', '引用', ...references]).join('\n');
     const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
     const link = create('a');
     link.href = url;
-    link.download = '知库问答.txt';
+    link.download = searching ? '知库原文检索.txt' : '知库问答.txt';
     document.body.append(link);
     link.click();
     link.remove();
@@ -419,7 +466,7 @@ async function readEvents(stream, receive) {
                 const lines = frame.split(/\r?\n/);
                 const event = lines.find(line => line.startsWith('event:'))?.slice(6).trim();
                 const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).replace(/^ /, '')).join('\n');
-                if (event && data) receive(event, JSON.parse(data));
+                if (event && data && receive(event, JSON.parse(data))) return;
             }
             if (done) break;
         }
@@ -433,7 +480,8 @@ function finishTurn(turn, outcome, label) {
     turn.final = true;
     turn.status.dataset.outcome = outcome;
     turn.status.textContent = label;
-    turn.exportButton.hidden = !['answered', 'excerpt'].includes(outcome) || turn.cited.length === 0;
+    turn.exportButton.hidden = outcome !== 'matched'
+        && (!['answered', 'excerpt'].includes(outcome) || turn.cited.length === 0);
     showAnswer(turn);
     if (state.sourceTurn === turn) setEvidence(turn);
     announce(label);
@@ -464,12 +512,13 @@ function handleEvent(turn, event, data) {
         case 'done':
             turn.cited = data.cited;
             finishTurn(turn, data.outcome, {
-                answered: '回答完成', excerpt: '原文摘录', insufficient: '资料不足', unverified: '引用校验未通过'
+                answered: '回答完成', excerpt: '原文摘录', insufficient: turn.mode === 'search' ? '未找到原文' : '资料不足',
+                unverified: '引用校验未通过', matched: `命中 ${turn.sources.length} 段`
             }[data.outcome]);
             break;
         case 'failure':
             turn.text = data.message;
-            finishTurn(turn, 'failure', '问答未完成');
+            finishTurn(turn, 'failure', turn.mode === 'search' ? '检索未完成' : '问答未完成');
             break;
     }
 }
@@ -478,10 +527,11 @@ async function ask(question) {
     const text = question.trim();
     if (!text || state.active || ui.question.disabled) return;
     const controller = new AbortController();
-    const turn = appendTurn(text);
+    const mode = ui.mode.value;
+    const turn = appendTurn(text, mode);
     const run = { controller, turn };
     state.active = run;
-    const body = JSON.stringify({ question: text, documentId: state.documentId });
+    const body = JSON.stringify({ question: text, documentIds: [...state.documentIds], mode });
     ui.question.value = '';
     setEvidence(turn);
     updateComposer();
@@ -492,12 +542,14 @@ async function ask(question) {
         });
         await readEvents(response.body, (event, data) => {
             if (state.active === run) handleEvent(turn, event, data);
+            return turn.final;
         });
-        if (!turn.final) throw new Error('回答流提前结束，请重新提问。');
+        if (!turn.final) throw new Error('连接提前结束，请重试。');
     } catch (error) {
         if (state.active !== run) return;
-        turn.text = controller.signal.aborted ? '本轮生成已停止。' : error.message;
-        finishTurn(turn, 'failure', controller.signal.aborted ? '已停止生成' : '问答未完成');
+        const task = mode === 'search' ? '检索' : '问答';
+        turn.text = controller.signal.aborted ? `本轮${task}已停止。` : error.message;
+        finishTurn(turn, 'failure', controller.signal.aborted ? `已停止${task}` : `${task}未完成`);
     } finally {
         if (state.active === run) {
             state.active = null;
@@ -513,8 +565,8 @@ async function writeDocument(work) {
     updateComposer();
     try {
         const result = await work();
-        libraryMessage(result.message, result.error);
-        await loadDocuments();
+        const refreshed = await loadDocuments();
+        libraryMessage(refreshed ? result.message : result.message + '列表刷新失败，请重新打开空间。', result.error || !refreshed);
     } catch (error) {
         libraryMessage(error.message, true);
     } finally {
@@ -535,6 +587,8 @@ function confirmDelete(doc) {
         if (dialog.returnValue === 'delete') {
             void writeDocument(async () => {
                 await requests(endpoint(`documents/${doc.id}`), { method: 'DELETE', headers: csrfHeaders() });
+                state.documents = state.documents.filter(document => document.id !== doc.id);
+                state.documentIds.delete(doc.id);
                 clearTurns();
                 return { message: '文档已从知识库删除。' };
             });
@@ -604,6 +658,7 @@ ui.file.addEventListener('change', () => {
     void uploadFiles(files);
 });
 ui.stop.addEventListener('click', () => state.active?.controller.abort());
+ui.mode.addEventListener('change', updateComposer);
 ui.question.addEventListener('input', updateComposer);
 ui.question.addEventListener('keydown', event => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {

@@ -43,7 +43,8 @@
             <p class="library-hint" id="library-hint">正在加载文档列表。</p>
             <input class="document-filter" id="document-filter" type="search" aria-label="按文件名筛选文档"
                    placeholder="按文件名筛选" maxlength="140" hidden>
-            <ul class="document-list" id="document-list" aria-label="选择检索范围"></ul>
+            <p class="library-hint selection-hint" id="document-scope-hint" hidden>可勾选多份文档。清空选择后检索全部。</p>
+            <ul class="document-list" id="document-list" aria-label="选择检索范围" aria-describedby="document-scope-hint"></ul>
             <p class="library-hint" id="document-empty" role="status" hidden>没有文件名匹配。</p>
             <p class="library-status" id="library-status" role="status"></p>
             <ul class="upload-errors" id="upload-errors" aria-label="上传失败的文件"></ul>
@@ -88,9 +89,14 @@
                 <label class="visually-hidden" for="question">输入问题</label>
                 <textarea id="question" rows="2" maxlength="500" placeholder="输入你想核对的问题…" disabled></textarea>
                 <div class="composer-actions">
+                    <label class="visually-hidden" for="lookup-mode">查询方式</label>
+                    <select class="lookup-mode" id="lookup-mode" disabled>
+                        <option value="answer">问答并引用</option>
+                        <option value="search">仅搜原文</option>
+                    </select>
                     <span class="model" id="model" title="当前本地生成模型"></span>
                     <span class="character-count" id="character-count" aria-hidden="true">0 / 500</span>
-                    <button type="submit" class="button send" id="ask" disabled>发送 <span aria-hidden="true">↑</span></button>
+                    <button type="submit" class="button send" id="ask" disabled><span id="send-label">发送</span> <span aria-hidden="true">↑</span></button>
                     <button type="button" class="button outline" id="stop" hidden>停止生成</button>
                 </div>
             </form>

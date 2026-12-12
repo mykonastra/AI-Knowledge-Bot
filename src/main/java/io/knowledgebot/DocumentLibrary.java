@@ -17,7 +17,7 @@ import org.springframework.stereotype.Service;
 @Service
 final class DocumentLibrary implements ApplicationRunner {
     private static final List<String> DEMO_FILES = List.of("版本发布规范.md", "生产故障分级.md", "回滚与恢复手册.md", "值班交接清单.md");
-    private static final int DOCUMENT_LIMIT = 30;
+    static final int DOCUMENT_LIMIT = 30;
     private static final int EMBEDDING_BATCH_SIZE = 16;
     private final DocumentParser parser;
     private final ChromaStore store;
