@@ -10,6 +10,8 @@ import java.util.Map;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
@@ -76,7 +78,8 @@ final class KnowledgeController {
     record Question(@NotBlank @Size(max = 500) String question,
                     @Pattern(regexp = DOCUMENT_ID) String documentId,
                     @Size(max = DocumentLibrary.DOCUMENT_LIMIT) List<@NotNull @Pattern(regexp = DOCUMENT_ID) String> documentIds,
-                    @Pattern(regexp = "answer|search|exact") String mode) {
+                    @Pattern(regexp = "answer|search|exact") String mode,
+                    @Pattern(regexp = Answers.CURSOR_FORMAT) String cursor) {
         Answers.Mode selectedMode() {
             return mode == null ? Answers.Mode.ANSWER : Answers.Mode.valueOf(mode.toUpperCase(Locale.ROOT));
         }
@@ -108,8 +111,10 @@ final class KnowledgeController {
 
     @GetMapping(DOCUMENT_PATH + "/{id}/content")
     ChromaStore.DocumentContent content(@PathVariable String scope, @PathVariable @Pattern(regexp = DOCUMENT_ID) String id,
+                                        @RequestParam(required = false) @Min(1) @Max(DocumentParser.MAX_CHUNKS) Integer part,
                                         Authentication authentication) {
-        return library.content(access.workspace(scope, authentication), id);
+        String workspace = access.workspace(scope, authentication);
+        return part == null ? library.content(workspace, id) : library.contentPage(workspace, id, part);
     }
 
     @PostMapping(path = PRIVATE_DOCUMENT_PATH, consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -132,9 +137,13 @@ final class KnowledgeController {
     ResponseEntity<Flux<ServerSentEvent<Object>>> ask(@PathVariable String scope, @Valid @RequestBody Question question,
                                                       Authentication authentication) {
         String workspace = access.workspace(scope, authentication);
+        Answers.Mode mode = question.selectedMode();
+        if (question.cursor() != null && mode != Answers.Mode.EXACT) {
+            throw new ApiProblem(HttpStatus.BAD_REQUEST, "只有精确查找支持翻页。");
+        }
         return ResponseEntity.ok().header("X-Accel-Buffering", "no")
                 .body(answers.stream(workspace, question.question().strip(), question.selectedDocuments(),
-                        question.selectedMode()));
+                        mode, question.cursor()));
     }
 
     @GetMapping("/healthz")

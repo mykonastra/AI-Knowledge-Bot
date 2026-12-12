@@ -119,6 +119,46 @@ class ChromaStoreTest {
         }
     }
 
+    @Test
+    void readerPageRequestsOnlyItsIdsAndChecksScopeAndPartBeforeReturningText() throws IOException {
+        var request = new AtomicReference<String>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (path.endsWith("/collections")) {
+                json(exchange, 200, "{\"id\":\"" + OLD + "\"}");
+            } else if (path.endsWith("/get")) {
+                request.set(body);
+                json(exchange, 200, """
+                        {"documents":["第十四段","其他账号","不在本页","第十三段"],"metadatas":[
+                          {"workspace":"github-101","document_id":"doc","part":14,"parts":24},
+                          {"workspace":"github-202","document_id":"doc","part":13,"parts":24},
+                          {"workspace":"github-101","document_id":"doc","part":25,"parts":25},
+                          {"workspace":"github-101","document_id":"doc","part":13,"parts":24}
+                        ]}
+                        """);
+            } else {
+                json(exchange, 500, "{}");
+            }
+        });
+        server.start();
+        try {
+            URI endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            var settings = new KnowledgeSettings(endpoint, false, 0.51, endpoint,
+                    new KnowledgeSettings.OAuth(false, null, null, null));
+            var store = new ChromaStore(settings, "test-embeddings");
+            var content = store.contentPage("github-101", "doc", 13, 14).orElseThrow();
+            assertThat(content.passages()).extracting(DocumentParser.Passage::text).containsExactly("第十三段", "第十四段");
+            var json = new ObjectMapper();
+            var body = json.readTree(request.get());
+            assertThat(body.path("ids")).isEqualTo(json.readTree("[\"doc-13\",\"doc-14\"]"));
+            assertThat(body.path("where").path("$and").path(0).path("workspace").asText()).isEqualTo("github-101");
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private void json(HttpExchange exchange, int status, String body) throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "application/json");

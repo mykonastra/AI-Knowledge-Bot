@@ -75,9 +75,11 @@ class AnswersTest {
     @Test
     void exactSearchUsesIndexAndValidatesTheHighlightWithoutEitherModel() {
         var scope = List.of("doc-a", "doc-b");
-        when(store.findText("github-101", scope, TextSearch.exact("p1").storagePattern(), 16)).thenReturn(List.of(
+        when(store.indexVersion("github-101")).thenReturn("revision-one");
+        when(store.findTextPage("github-101", scope, TextSearch.exact("p1").storagePattern(), 0, 4))
+                .thenReturn(new ChromaStore.TextPage(List.of(
                 new ChromaStore.Match("doc-a", "手册", "高优先", 0, 1, "🚨P10：半小时，P1 告警：十分钟。", Double.NaN),
-                new ChromaStore.Match("doc-b", "手册", "低优先", 0, 1, "P10 故障。", Double.NaN)));
+                new ChromaStore.Match("doc-b", "手册", "低优先", 0, 1, "P10 故障。", Double.NaN)), false));
         var events = inference.run(() -> events("p1", scope, Mode.EXACT));
         assertThat(events).extracting(ServerSentEvent::event).containsExactly("status", "sources", "done");
         assertThat((List<?>) events.get(1).data()).singleElement().satisfies(result -> {
@@ -85,6 +87,32 @@ class AnswersTest {
             assertThat(source.documentId()).isEqualTo("doc-a");
             assertThat(source.excerpt().substring(source.match().start(), source.match().end())).isEqualTo("P1");
         });
+        verifyNoInteractions(embeddings, chat);
+    }
+
+    @Test
+    void exactContinuationIsBoundToTheQuerySelectionAndIndexRevision() {
+        var documents = List.of("doc");
+        when(store.indexVersion("github-101")).thenReturn("revision-one");
+        String pattern = TextSearch.exact("巡检").storagePattern();
+        var first = new ChromaStore.Match("doc", "清单", "第一段", 0, 1, "巡检第一段。", Double.NaN);
+        var second = new ChromaStore.Match("doc", "清单", "第五段", 0, 5, "巡检第五段。", Double.NaN);
+        when(store.findTextPage("github-101", documents, pattern, 0, 4))
+                .thenReturn(new ChromaStore.TextPage(List.of(first), true));
+        when(store.findTextPage("github-101", documents, pattern, 4, 4))
+                .thenReturn(new ChromaStore.TextPage(List.of(second), false));
+
+        var opening = events("巡检", documents, Mode.EXACT);
+        String cursor = (String) ((Map<?, ?>) opening.getLast().data()).get("nextCursor");
+        assertThat(cursor).matches(Answers.CURSOR_FORMAT);
+        var next = events("巡检", documents, Mode.EXACT, cursor);
+        assertThat(next.get(1).data().toString()).contains("第五段");
+        assertThat(((Map<?, ?>) next.getLast().data()).get("nextCursor")).isNull();
+        assertThat(events("交接", documents, Mode.EXACT, cursor).getLast().data().toString()).contains("status=409");
+        assertThat(events("巡检", List.of("other"), Mode.EXACT, cursor).getLast().data().toString()).contains("status=409");
+        when(store.indexVersion("github-101")).thenReturn("revision-two");
+        assertThat(events("巡检", documents, Mode.EXACT, cursor).getLast().data().toString()).contains("status=409");
+        verify(store).findTextPage("github-101", documents, pattern, 4, 4);
         verifyNoInteractions(embeddings, chat);
     }
 
@@ -261,7 +289,11 @@ class AnswersTest {
     }
 
     private List<ServerSentEvent<Object>> events(String question, List<String> scope, Mode mode) {
-        return answers.stream("github-101", question, scope, mode).collectList().block(Duration.ofSeconds(5));
+        return events(question, scope, mode, null);
+    }
+
+    private List<ServerSentEvent<Object>> events(String question, List<String> scope, Mode mode, String cursor) {
+        return answers.stream("github-101", question, scope, mode, cursor).collectList().block(Duration.ofSeconds(5));
     }
 
     private ChatResponse reply(String text) {

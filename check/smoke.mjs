@@ -33,6 +33,11 @@ assert.equal(document.id, release.id);
 assert.deepEqual(passages.map(passage => passage.part), Array.from({ length: release.chunks }, (_, index) => index + 1));
 assert.ok(passages.some(passage => passage.section === '常规发布窗口' && passage.text.includes('14:00')));
 assert.equal((await request(`/api/workspaces/private/documents/${release.id}/content`)).status, 401);
+const anchoredReader = await request(`/api/workspaces/demo/documents/${release.id}/content?part=2`);
+assert.equal(anchoredReader.status, 200);
+assert.deepEqual((await anchoredReader.json()).passages, passages);
+assert.equal((await request(`/api/workspaces/demo/documents/${release.id}/content?part=0`)).status, 400);
+assert.equal((await request(`/api/workspaces/demo/documents/${release.id}/content?part=180`)).status, 404);
 
 function ask(question, selection = {}, includeCsrf = true) {
     const headers = { Cookie: cookie, 'Content-Type': 'application/json', Accept: 'text/event-stream' };

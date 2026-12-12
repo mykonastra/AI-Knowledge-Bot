@@ -19,6 +19,7 @@ final class DocumentLibrary implements ApplicationRunner {
     private static final List<String> DEMO_FILES = List.of("版本发布规范.md", "生产故障分级.md", "回滚与恢复手册.md", "值班交接清单.md");
     static final int DOCUMENT_LIMIT = 30;
     private static final int EMBEDDING_BATCH_SIZE = 16;
+    private static final int READER_PAGE_SIZE = 12;
     private final DocumentParser parser;
     private final ChromaStore store;
     private final EmbeddingModel embeddings;
@@ -54,6 +55,13 @@ final class DocumentLibrary implements ApplicationRunner {
     ChromaStore.DocumentContent content(String workspace, String docId) {
         return store.content(workspace, docId)
                 .orElseThrow(() -> new ApiProblem(HttpStatus.NOT_FOUND, "当前空间中找不到此文档。"));
+    }
+
+    ChromaStore.DocumentContent contentPage(String workspace, String docId, int part) {
+        int first = (part - 1) / READER_PAGE_SIZE * READER_PAGE_SIZE + 1;
+        return store.contentPage(workspace, docId, first, Math.min(first + READER_PAGE_SIZE - 1, DocumentParser.MAX_CHUNKS))
+                .filter(content -> content.passages().stream().anyMatch(passage -> passage.part() == part))
+                .orElseThrow(() -> new ApiProblem(HttpStatus.NOT_FOUND, "当前文档中找不到此片段。"));
     }
 
     ChromaStore.IndexedDocument add(String workspace, String originalName, byte[] bytes) {

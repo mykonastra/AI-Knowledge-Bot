@@ -1,5 +1,6 @@
 package io.knowledgebot;
 
+import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -36,11 +37,13 @@ import reactor.core.scheduler.Schedulers;
 final class Answers {
     static final String NO_EVIDENCE = "没有找到足够的资料来回答这个问题。";
     static final String UNVERIFIED = "检索到了相关资料，但未能生成带有效引用的答案。请查看右侧原文，或换一种问法。";
+    static final String CURSOR_FORMAT = "[1-9][0-9]{0,3}\\.[a-f0-9]{64}";
     private static final String NO_MATCHES = "所选范围内没有找到相关原文。";
     private static final Pattern ANSWER_START = Pattern.compile("\"answer\"\\s*:\\s*\"");
     private static final Pattern RECURRING_INTERVAL = Pattern.compile("每(?:隔)?([0-9]+(?:\\.[0-9]+)?(?:分钟|小时|秒|天|周|个月))");
     private static final Pattern NUMBER = Pattern.compile("[0-9]+(?:[.:][0-9]+)*(?:[%‰])?");
     private static final int MAX_SOURCES = 4;
+    private static final int MAX_LOOKUP_OFFSET = DocumentLibrary.DOCUMENT_LIMIT * DocumentParser.MAX_CHUNKS;
     private static final int IDENTIFIER_CANDIDATES = 8;
     private static final int EXACT_CANDIDATES = 16;
     private static final int MAX_DRAFT_LENGTH = 16_384;
@@ -65,7 +68,11 @@ final class Answers {
 
     record Source(int number, String documentId, String title, String section, int page, int part, String excerpt,
                   @JsonInclude(JsonInclude.Include.NON_NULL) TextSearch.Range match) {}
-    private record Retrieval(List<Source> sources, Set<String> missingCodes) {}
+    private record Retrieval(List<Source> sources, Set<String> missingCodes, String nextCursor) {
+        Retrieval(List<Source> sources, Set<String> missingCodes) {
+            this(sources, missingCodes, null);
+        }
+    }
     private record PromptSource(int number, String title, String section, String text) {}
     private record PromptInput(String question, List<PromptSource> sources) {}
 
@@ -79,15 +86,17 @@ final class Answers {
         this.settings = settings;
     }
 
-    Flux<ServerSentEvent<Object>> stream(String workspace, String question, List<String> documentIds, Mode mode) {
+    Flux<ServerSentEvent<Object>> stream(String workspace, String question, List<String> documentIds, Mode mode,
+                                        String cursor) {
         Flux<ServerSentEvent<Object>> answerEvents = Flux.concat(
                         Flux.just(event("status", Map.of("stage", "retrieving"))),
                         Mono.fromCallable(() -> inference.lookup(() -> mode == Mode.EXACT
-                                        ? new Retrieval(findOriginal(workspace, question, documentIds), Set.of())
+                                        ? findOriginal(workspace, question, documentIds, cursor)
                                         : retrieve(workspace, question, documentIds)))
                                 .subscribeOn(Schedulers.boundedElastic())
-                                .flatMapMany(found -> mode == Mode.ANSWER ? answer(question, found) : search(found.sources())))
-                .onErrorResume(ApiProblem.class, error -> Flux.just(event("failure", Map.of("message", error.getMessage()))))
+                                .flatMapMany(found -> mode == Mode.ANSWER ? answer(question, found) : search(found)))
+                .onErrorResume(ApiProblem.class, error -> Flux.just(event("failure",
+                        Map.of("message", error.getMessage(), "status", error.status().value()))))
                 .onErrorResume(error -> {
                     // Keep question, excerpts and provider payloads out of the logs.
                     LOG.warn("Answer stream failed ({})", error.getClass().getSimpleName());
@@ -100,16 +109,51 @@ final class Answers {
                 .takeUntilOther(shared.then(Mono.just(true)))));
     }
 
-    private List<Source> findOriginal(String workspace, String phrase, List<String> documentIds) {
+    private Retrieval findOriginal(String workspace, String phrase, List<String> documentIds, String cursor) {
         TextSearch criterion = TextSearch.exact(phrase);
+        String scope = String.join(",", documentIds.stream().sorted().toList());
+        // Reopen a restored collection on a first-page lookup. A continuation belongs to one index revision.
+        for (int attempt = 0; attempt < 2; attempt++) {
+            String version = store.indexVersion(workspace);
+            String key = version + "\n" + workspace + "\n" + scope + "\n" + phrase;
+            int offset = cursorOffset(cursor, key);
+            var page = store.findTextPage(workspace, documentIds, criterion.storagePattern(), offset, MAX_SOURCES);
+            if (version.equals(store.indexVersion(workspace))) {
+                String nextCursor = page.hasMore() ? cursorFor(offset + MAX_SOURCES, key) : null;
+                return new Retrieval(exactSources(page.matches(), criterion), Set.of(), nextCursor);
+            }
+            if (cursor != null) {
+                break;
+            }
+        }
+        throw staleCursor();
+    }
+
+    private int cursorOffset(String cursor, String key) {
+        if (cursor == null) {
+            return 0;
+        }
+        int offset = Integer.parseInt(cursor.substring(0, cursor.indexOf('.')));
+        if (offset >= MAX_LOOKUP_OFFSET || !cursor.equals(cursorFor(offset, key))) {
+            throw staleCursor();
+        }
+        return offset;
+    }
+
+    private String cursorFor(int offset, String key) {
+        return offset + "." + ChromaStore.sha256((offset + "\n" + key).getBytes(StandardCharsets.UTF_8));
+    }
+
+    private ApiProblem staleCursor() {
+        return new ApiProblem(HttpStatus.CONFLICT, "索引或查找范围已变化，请重新查找。");
+    }
+
+    private List<Source> exactSources(List<ChromaStore.Match> candidates, TextSearch criterion) {
         var hits = new ArrayList<Source>();
-        for (var match : store.findText(workspace, documentIds, criterion.storagePattern(), EXACT_CANDIDATES)) {
+        for (var match : candidates) {
             var range = criterion.firstIn(match.text());
             if (range != null) {
                 hits.add(source(hits.size() + 1, match, range));
-                if (hits.size() == MAX_SOURCES) {
-                    break;
-                }
             }
         }
         return List.copyOf(hits);
@@ -192,11 +236,14 @@ final class Answers {
         return section.length() >= 2 && normalizedQuestion.contains(section);
     }
 
-    private Flux<ServerSentEvent<Object>> search(List<Source> sources) {
-        var matchEvent = event("sources", sources);
-        return sources.isEmpty()
-                ? Flux.just(matchEvent, event("replace", Map.of("text", NO_MATCHES)), done("insufficient", Set.of()))
-                : Flux.just(matchEvent, done("matched", Set.of()));
+    private Flux<ServerSentEvent<Object>> search(Retrieval found) {
+        var matchEvent = event("sources", found.sources());
+        boolean empty = found.sources().isEmpty();
+        String outcome = empty ? "insufficient" : "matched";
+        var completion = found.nextCursor() == null ? done(outcome, Set.of())
+                : event("done", Map.of("outcome", outcome, "cited", Set.of(), "nextCursor", found.nextCursor()));
+        return empty ? Flux.just(matchEvent, event("replace", Map.of("text", NO_MATCHES)), completion)
+                : Flux.just(matchEvent, completion);
     }
 
     private Flux<ServerSentEvent<Object>> answer(String question, Retrieval found) {

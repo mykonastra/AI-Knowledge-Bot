@@ -10,7 +10,7 @@
 
 上图来自本地运行。回答引用了《生产故障分级》中的 P1 响应小节，可以直接核对 **10 分钟内确认、每 30 分钟同步一次**的原文。
 
-左侧可勾选一份或多份文档，清空勾选后检索整个空间。输入框下方可选择 **问答并引用**、**仅搜原文** 或 **精确查找**。仅搜原文适合用自然语言描述线索。精确查找适合查故障编号、版本号和原句，忽略字母大小写，并在每段原文标出首处命中。结果可定位和导出，私有空间还支持批量上传和按文件名筛选。
+左侧可勾选一份或多份文档，清空勾选后检索整个空间。输入框下方可选择 **问答并引用**、**仅搜原文** 或 **精确查找**。仅搜原文适合用自然语言描述线索。精确查找适合查故障编号、版本号和原句，忽略字母大小写，每页展示最多 4 段并高亮首处命中。点击命中可打开原文所在页，私有空间还支持批量上传和按文件名筛选。
 
 ## 运行起来
 
@@ -47,6 +47,13 @@ docker compose ps
 </details>
 
 <details>
+<summary>查看检索翻页与长文档阅读</summary>
+
+![在虚构巡检手册的精确查找结果中翻页，右侧阅读器按 12 段显示原文](docs/images/paged-reader.png)
+
+</details>
+
+<details>
 <summary>查看引用如何定位到文档</summary>
 
 ![读者从引用跳到生产故障分级文档，高亮 P1 故障响应片段](docs/images/document-reader.png)
@@ -75,6 +82,7 @@ flowchart LR
 | 私有检索 | 服务端以 GitHub 数字用户 ID 确定空间，查询、列举、阅读与删除均带空间过滤。联合检索用文档 ID 限定范围，并复核 Chroma 返回的归属。公开样例空间只读。 [Chroma 元数据筛选](https://docs.trychroma.com/docs/querying-collections/metadata-filtering) |
 | 带依据的回答 | 语义检索使用余弦相似度筛选。遇到 P1、ERR-301 或 v1.2.0 这类编号时，先从候选片段或精确查找核对编号。所选范围缺少编号依据时直接提示资料不足。应用也校验引用编号、回答中的数字和周期性时间限定，发现改写风险时显示原文摘录。 |
 | 原文检索 | 仅搜原文通过嵌入模型匹配相关段落。精确查找直接读取 Chroma 的正文索引，按片段内的连续文字匹配，模型暂不可用时仍可查询已有索引。 [Chroma 全文检索](https://docs.trychroma.com/docs/querying-collections/full-text-search) |
+| 翻页与定位 | 精确查找的后续页沿用提交时的文档范围。同一空间写入或删除文档后，旧游标失效，可以重新查找。阅读器通过片段 ID 读取指定位置所在的 12 段。 [Chroma 按 ID 读取](https://docs.trychroma.com/reference/chroma-api/record/get-records) |
 | 流式体验 | 使用 POST + SSE，先显示检索依据，再送回生成增量。连接空闲时发送注释心跳。用户可以停止当前任务、定位原文或导出本轮结果。 |
 
 默认用 `qwen3-embedding:0.6b` 计算嵌入，用 `qwen2.5:1.5b` 生成。文档文本、向量和问题由部署环境内的 Chroma 与 Ollama 处理。GitHub 用于身份验证。引用编号校验可减少无依据回答，语义正确性仍应通过原文核对。
@@ -87,6 +95,8 @@ flowchart LR
 
 ## 性能
 
+在同一份 72 段的虚构巡检手册上，从引用定位到第 55 段。v1.3.0 返回全部段落，JSON 响应体为 23,014 字节。v1.4.0 读取第 49–60 段，返回 4,012 字节，响应体减少约 **82.6%**。复测使用同一份既有索引。
+
 同一空间的重复问题可在 5 分钟内复用向量，缓存最多 64 条。缓存命中的语义检索和精确查找使用独立的读取并发额度，仍从 Chroma 检索当前可访问的文档。计算嵌入、生成回答和索引写入共用一个推理槽，读取最多并行 8 个。
 
 在同一台 Windows 11、Docker Desktop 环境以 CPU 测试。每组先预热一次，再以 8 并发发出 40 批，共 320 个请求。P95 统计成功返回原文的请求。
@@ -96,6 +106,7 @@ flowchart LR
 | v1.2.0 仅搜原文 | 40 / 320 | 280 | 15 毫秒 |
 | v1.3.0 仅搜原文 | 320 / 320 | 0 | 24 毫秒 |
 | v1.3.0 精确查找 | 320 / 320 | 0 | 15 毫秒 |
+| v1.4.0 精确查找 | 320 / 320 | 0 | 24 毫秒 |
 
 完整问答另有模型生成开销。语义检索的缓存未命中时会计算问题向量，推理槽繁忙时可重试。
 
@@ -110,7 +121,9 @@ node check/lookup-load.mjs http://localhost:8080 40 8 search
 node check/lookup-load.mjs http://localhost:8080 40 8 exact
 ```
 
-Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、多文档过滤、精确匹配、高亮位置、文档解析、缓存隔离、SSE 分片、拒答、引用校验和存储重连。Node.js 20+ 的验收脚本需启动完整服务。冒烟测试会用真实索引核对问题中的 P4 或 P10 是否被错误地当作 P1 回答，以及包含正则符号的输入是否按字面查找。
+Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、多文档过滤、精确匹配、翻页游标、按段读取、文档解析、缓存隔离、SSE 分片、拒答、引用校验和存储重连。Node.js 20+ 的验收脚本需启动完整服务。冒烟测试会在真实索引核对引用定位、未知编号拒答和字面查找。
+
+在 72 段的巡检样例中，测试逐页读取了全部命中，并验证了删除后的旧游标拒绝、两账号之间的隔离及浏览器翻页。文档栏、问答区和阅读器分别在桌面和 390、320 像素的窄屏下验证。
 
 服务在启动 SSE 异步处理前写入安全响应头。每轮 8 个并发请求、共 1,040 个请求的本地复测中，修复前有 7 个响应头无法解析，修复后全部收到合法的 HTTP 响应。 [Spring Security HeaderWriterFilter](https://docs.spring.io/spring-security/site/docs/current/api/org/springframework/security/web/header/HeaderWriterFilter.html)
 
@@ -119,12 +132,14 @@ Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、多文档过滤、精确匹配
 | `GET /healthz` | 检查 Chroma、Ollama 和模型是否就绪，可用 `indexReady` 字段判断索引可用性 |
 | `GET /api/session` | 获取空间、登录状态和 CSRF 信息 |
 | `GET /api/workspaces/{demo\|private}/documents` | 列出当前空间的文档 |
-| `GET /api/workspaces/{demo\|private}/documents/{id}/content` | 按顺序读取文档片段及页码或小节 |
+| `GET /api/workspaces/{demo\|private}/documents/{id}/content` | 传入 `?part=55` 读取该片段所在页，省略 `part` 返回完整索引段落 |
 | `POST /api/workspaces/private/documents` | 上传文档，multipart 字段为 `file` |
 | `DELETE /api/workspaces/private/documents/{id}` | 删除当前账号的文档索引 |
 | `POST /api/workspaces/{demo\|private}/ask` | 接收问题、文档范围与查询方式，返回 SSE |
 
 `question` 接收 1–500 个字符，`documentIds` 接收最多 30 个文档 ID。省略范围或传空数组会检索全部文档。已有调用可继续传单个 `documentId`。`mode` 默认是 `answer`，`search` 对应仅搜原文，`exact` 对应精确查找。精确查找返回的 `sources[].match` 是原文首处命中的 UTF-16 起止位置，起点包含，终点排除。
+
+精确查找还有后续页时，`done.nextCursor` 会携带游标。下一次请求沿用原问题和文档范围，将该值传入 `cursor`。索引或范围变化时，SSE `failure.status` 为 `409`，重新查找从第一页开始。浏览器的导出按钮保存当前显示的精确查找结果。
 
 SSE 事件包括 `status`、`sources`、`token`、`replace`、`done` 与 `failure`。`token` 携带生成中的正文增量，`replace` 用带引用的正文、原文摘录或拒答内容替换草稿。原文检索成功时发送 `sources` 与 `done`，其中 `done.outcome` 为 `matched`，`cited` 为空数组。写操作和 SSE 请求使用会话 Cookie 与 CSRF 请求头。
 

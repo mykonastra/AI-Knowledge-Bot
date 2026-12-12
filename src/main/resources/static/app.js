@@ -7,7 +7,8 @@ const ui = {
     upload: byId('upload'), libraryStatus: byId('library-status'), reachability: byId('reachability'),
     filter: byId('document-filter'), uploadErrors: byId('upload-errors'),
     references: byId('reference-panel'), reader: byId('document-reader'),
-    readerTitle: byId('reader-title'), readerStatus: byId('reader-status'), readerParts: byId('reader-parts')
+    readerTitle: byId('reader-title'), readerStatus: byId('reader-status'), readerParts: byId('reader-parts'),
+    readerNav: byId('reader-nav'), readerPrevious: byId('reader-previous'), readerNext: byId('reader-next')
 };
 const state = {
     session: null, scope: null, documentIds: new Set(), documents: [], turns: [], active: null,
@@ -89,7 +90,7 @@ function updateComposer() {
     ui.send.disabled = !ready || !ui.question.value.trim() || !!state.active;
     ui.send.hidden = !!state.active;
     ui.stop.hidden = !state.active;
-    ui.stop.textContent = searching ? '停止检索' : '停止生成';
+    ui.stop.textContent = state.active?.pageRequest ? '停止翻页' : searching ? '停止检索' : '停止生成';
     ui.mode.disabled = !ready || !!state.active;
     byId('send-label').textContent = searching ? '检索' : '发送';
     byId('model').classList.toggle('mode-hidden', searching);
@@ -296,13 +297,121 @@ function appendTurn(question, mode) {
     actions.append(evidenceButton, exportButton);
     row.append(create('div', 'user-message', question), header, content, actions);
     ui.turns.append(row);
-    const turn = { row, question, mode, status, content, evidenceButton, exportButton, text: '', sources: [], cited: [], final: false };
+    const turn = {
+        row, question, mode, status, content, evidenceButton, exportButton,
+        workspace: state.scope, documentIds: [...state.documentIds], text: '', sources: [], cited: [], final: false
+    };
     evidenceButton.addEventListener('click', () => setEvidence(turn, turn.cited[0] ?? 1, true));
     exportButton.addEventListener('click', () => exportTurn(turn));
+    if (mode === 'exact') addLookupPager(turn);
     state.turns.push(turn);
     updateWelcome();
     row.scrollIntoView({ block: 'start' });
     return turn;
+}
+
+function addLookupPager(turn) {
+    const nav = create('nav', 'lookup-pager');
+    nav.hidden = true;
+    nav.setAttribute('aria-label', '精确查找结果翻页');
+    const button = label => {
+        const element = create('button', 'button small outline', label);
+        element.type = 'button';
+        return element;
+    };
+    const previous = button('上一页');
+    const next = button('下一页');
+    const reload = button('重新查找');
+    const label = create('span', 'lookup-page-number');
+    const notice = create('span', 'lookup-page-notice');
+    notice.setAttribute('role', 'status');
+    nav.append(previous, label, next, reload, notice);
+    turn.row.append(nav);
+    const pager = { nav, previous, next, reload, label, notice, index: 0, cursors: [null], nextCursor: null, invalid: false, busy: false };
+    turn.pager = pager;
+    previous.addEventListener('click', () => void loadLookupPage(turn, pager.index - 1));
+    next.addEventListener('click', () => void loadLookupPage(turn, pager.index + 1));
+    reload.addEventListener('click', () => void loadLookupPage(turn, 0));
+}
+
+function updateLookupPager(turn) {
+    const pager = turn.pager;
+    if (!pager) return;
+    pager.nav.hidden = pager.index === 0 && !pager.nextCursor && !pager.invalid;
+    pager.previous.hidden = pager.invalid;
+    pager.next.hidden = pager.invalid;
+    pager.label.hidden = pager.invalid;
+    pager.reload.hidden = !pager.invalid;
+    pager.previous.disabled = pager.busy || pager.index === 0;
+    pager.next.disabled = pager.busy || !pager.nextCursor;
+    pager.reload.disabled = pager.busy;
+    pager.label.textContent = `第 ${pager.index + 1} 页`;
+    turn.exportButton.textContent = pager.nav.hidden ? '导出本轮' : '导出本页';
+}
+
+async function loadLookupPage(turn, index) {
+    const pager = turn.pager;
+    if (state.active || state.writing || state.scope !== turn.workspace || !turn.row.isConnected || index < 0) return;
+    const cursor = index > pager.index ? pager.nextCursor : pager.cursors[index];
+    if (index !== 0 && !cursor) return;
+    const run = { controller: new AbortController(), turn, pageRequest: true };
+    state.active = run;
+    pager.busy = true;
+    pager.notice.textContent = '正在翻页…';
+    updateLookupPager(turn);
+    updateComposer();
+    try {
+        const response = await requestTurn(turn, cursor, run.controller.signal);
+        let sources;
+        let completion;
+        let text = '';
+        await readEvents(response.body, (event, data) => {
+            if (event === 'sources') sources = data;
+            if (event === 'replace') text = data.text;
+            if (event === 'failure') throw Object.assign(new Error(data.message), { status: data.status });
+            if (event === 'done') {
+                completion = data;
+                return true;
+            }
+            return false;
+        });
+        if (state.active !== run) return;
+        if (!completion || !sources) throw new Error('连接提前结束，请重试。');
+        pager.index = index;
+        pager.cursors[index] = cursor ?? null;
+        pager.cursors.length = index + 1;
+        pager.nextCursor = completion.nextCursor ?? null;
+        pager.invalid = false;
+        pager.notice.textContent = '';
+        turn.sources = sources;
+        turn.cited = completion.cited;
+        turn.text = text;
+        closeReader();
+        state.sourceTurn = null;
+        finishTurn(turn, completion.outcome, turnLabel(turn, completion.outcome));
+        setEvidence(turn);
+    } catch (error) {
+        if (state.active !== run) return;
+        if (error.status === 409) {
+            if (state.sourceTurn === turn) closeReader();
+            pager.invalid = true;
+            pager.nextCursor = null;
+            pager.notice.textContent = '';
+            turn.sources = [];
+            turn.cited = [];
+            turn.text = error.message;
+            finishTurn(turn, 'failure', '查找范围已更新');
+        } else {
+            pager.notice.textContent = run.controller.signal.aborted ? '已停止翻页' : error.message;
+        }
+    } finally {
+        if (state.active === run) {
+            state.active = null;
+            pager.busy = false;
+            updateLookupPager(turn);
+            updateComposer();
+        }
+    }
 }
 
 function showAnswer(turn) {
@@ -341,7 +450,7 @@ function showAnswer(turn) {
 }
 
 function setEvidence(turn, requestedNumber, focus = false) {
-    if (!turn || focus) closeReader();
+    if (!turn || focus || state.sourceTurn !== turn) closeReader();
     const previous = state.sourceTurn === turn
         ? new Set([...ui.sources.querySelectorAll('details[open]')].map(detail => Number(detail.dataset.source))) : new Set();
     state.sourceTurn = turn;
@@ -404,7 +513,7 @@ function passageLocation(passage) {
 function closeReader(restoreFocus = false) {
     const reader = state.reader;
     if (!reader) return;
-    reader.controller.abort();
+    reader.controller?.abort();
     state.reader = null;
     ui.reader.hidden = true;
     ui.readerParts.replaceChildren();
@@ -415,24 +524,42 @@ function closeReader(restoreFocus = false) {
     }
 }
 
-async function openReader(id, title, part, origin) {
+function openReader(id, title, part, origin) {
     closeReader();
-    const reader = { controller: new AbortController(), origin };
+    const reader = { id, origin, controller: null, previous: null, next: null };
     state.reader = reader;
     ui.references.hidden = true;
     ui.reader.hidden = false;
     ui.readerTitle.textContent = title;
+    ui.readerNav.hidden = true;
+    ui.readerTitle.focus({ preventScroll: true });
+    ui.reader.scrollIntoView({ block: 'nearest' });
+    return loadReaderPage(reader, part ?? 1, part != null);
+}
+
+async function loadReaderPage(reader, part, locate = false) {
+    reader.controller?.abort();
+    const controller = new AbortController();
+    reader.controller = controller;
+    ui.readerPrevious.disabled = true;
+    ui.readerNext.disabled = true;
     ui.readerStatus.textContent = '正在读取文档片段…';
     ui.readerParts.replaceChildren();
     byId('evidence').scrollTop = 0;
-    ui.readerTitle.focus({ preventScroll: true });
-    ui.reader.scrollIntoView({ block: 'nearest' });
     try {
-        const response = await requests(endpoint(`documents/${id}/content`), { signal: reader.controller.signal });
+        const response = await requests(endpoint(`documents/${reader.id}/content?part=${part}`), { signal: controller.signal });
         const { document: loaded, passages } = await response.json();
-        if (state.reader !== reader) return;
+        if (state.reader !== reader || reader.controller !== controller) return;
+        const first = passages[0].part;
+        const last = passages.at(-1).part;
+        reader.previous = first > 1 ? first - 1 : null;
+        reader.next = last < loaded.chunks ? last + 1 : null;
+        ui.readerPrevious.disabled = reader.previous === null;
+        ui.readerNext.disabled = reader.next === null;
+        ui.readerNav.hidden = reader.previous === null && reader.next === null;
         ui.readerTitle.textContent = loaded.title;
-        ui.readerStatus.textContent = `共 ${passages.length} 个索引片段`;
+        ui.readerStatus.textContent = ui.readerNav.hidden ? `共 ${loaded.chunks} 个索引片段`
+            : `第 ${first}–${last} 段，共 ${loaded.chunks} 段`;
         let target;
         for (const passage of passages) {
             const card = create('details', 'source-card reader-passage');
@@ -441,11 +568,11 @@ async function openReader(id, title, part, origin) {
                 create('span', 'source-number', String(passage.part)),
                 create('strong', 'source-title', passageLocation(passage))
             );
-            if (passage.part === part) {
+            if (locate && passage.part === part) {
                 card.dataset.current = '';
                 target = summary;
             }
-            card.open = passage.part === (part ?? passages[0].part);
+            card.open = passage.part === (locate ? part : first);
             card.append(summary, create('p', 'source-excerpt', passage.text));
             ui.readerParts.append(card);
         }
@@ -454,7 +581,10 @@ async function openReader(id, title, part, origin) {
             target.scrollIntoView({ block: 'nearest' });
         }
     } catch (error) {
-        if (state.reader === reader) ui.readerStatus.textContent = error.message;
+        if (state.reader === reader && reader.controller === controller) {
+            ui.readerNav.hidden = true;
+            ui.readerStatus.textContent = error.message;
+        }
     }
 }
 
@@ -462,7 +592,8 @@ function exportTurn(turn) {
     const searching = turn.mode !== 'answer';
     const references = turn.sources.filter(source => searching || turn.cited.includes(source.number))
         .map(source => `[${source.number}] ${source.title}（${passageLocation(source)}）\n${source.excerpt}`);
-    const text = (searching ? ['检索词', turn.question, '', '命中原文', ...references]
+    const heading = turn.pager && !turn.pager.nav.hidden ? `命中原文（第 ${turn.pager.index + 1} 页）` : '命中原文';
+    const text = (searching ? ['检索词', turn.question, '', heading, ...references]
         : ['问题', turn.question, '', '回答', turn.text, '', '引用', ...references]).join('\n');
     const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
     const link = create('a');
@@ -504,11 +635,20 @@ function finishTurn(turn, outcome, label) {
     turn.final = true;
     turn.status.dataset.outcome = outcome;
     turn.status.textContent = label;
+    turn.evidenceButton.hidden = turn.sources.length === 0;
     turn.exportButton.hidden = outcome !== 'matched'
         && (!['answered', 'excerpt'].includes(outcome) || turn.cited.length === 0);
     showAnswer(turn);
+    updateLookupPager(turn);
     if (state.sourceTurn === turn) setEvidence(turn);
     announce(label);
+}
+
+function turnLabel(turn, outcome) {
+    return {
+        answered: '回答完成', excerpt: '原文摘录', insufficient: turn.mode === 'answer' ? '资料不足' : '未找到原文',
+        unverified: '引用校验未通过', matched: `命中 ${turn.sources.length} 段`
+    }[outcome];
 }
 
 function handleEvent(turn, event, data) {
@@ -535,16 +675,23 @@ function handleEvent(turn, event, data) {
             break;
         case 'done':
             turn.cited = data.cited;
-            finishTurn(turn, data.outcome, {
-                answered: '回答完成', excerpt: '原文摘录', insufficient: turn.mode === 'answer' ? '资料不足' : '未找到原文',
-                unverified: '引用校验未通过', matched: `命中 ${turn.sources.length} 段`
-            }[data.outcome]);
+            if (turn.pager) turn.pager.nextCursor = data.nextCursor ?? null;
+            finishTurn(turn, data.outcome, turnLabel(turn, data.outcome));
             break;
         case 'failure':
+            if (turn.pager && data.status === 409) turn.pager.invalid = true;
             turn.text = data.message;
             finishTurn(turn, 'failure', turn.mode === 'answer' ? '问答未完成' : '检索未完成');
             break;
     }
+}
+
+function requestTurn(turn, cursor, signal) {
+    const body = JSON.stringify({ question: turn.question, documentIds: turn.documentIds, mode: turn.mode, cursor });
+    return requests(`/api/workspaces/${turn.workspace}/ask`, {
+        method: 'POST', body, signal,
+        headers: { ...csrfHeaders(), 'Content-Type': 'application/json', Accept: 'text/event-stream' }
+    });
 }
 
 async function ask(question) {
@@ -555,15 +702,11 @@ async function ask(question) {
     const turn = appendTurn(text, mode);
     const run = { controller, turn };
     state.active = run;
-    const body = JSON.stringify({ question: text, documentIds: [...state.documentIds], mode });
     ui.question.value = '';
     setEvidence(turn);
     updateComposer();
     try {
-        const response = await requests(endpoint('ask'), {
-            method: 'POST', body, signal: controller.signal,
-            headers: { ...csrfHeaders(), 'Content-Type': 'application/json', Accept: 'text/event-stream' }
-        });
+        const response = await requestTurn(turn, undefined, controller.signal);
         await readEvents(response.body, (event, data) => {
             if (state.active === run) handleEvent(turn, event, data);
             return turn.final;
@@ -660,6 +803,14 @@ byId('library-toggle').addEventListener('click', event => {
 });
 byId('reset-chat').addEventListener('click', () => { clearTurns(); ui.question.focus(); });
 byId('reader-back').addEventListener('click', () => closeReader(true));
+ui.readerPrevious.addEventListener('click', () => {
+    const reader = state.reader;
+    if (reader?.previous) void loadReaderPage(reader, reader.previous);
+});
+ui.readerNext.addEventListener('click', () => {
+    const reader = state.reader;
+    if (reader?.next) void loadReaderPage(reader, reader.next);
+});
 ui.filter.addEventListener('input', renderDocuments);
 byId('logout').addEventListener('click', async () => {
     try {

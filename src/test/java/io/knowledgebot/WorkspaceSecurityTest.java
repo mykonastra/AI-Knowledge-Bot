@@ -77,6 +77,8 @@ class WorkspaceSecurityTest {
         when(library.content("github-101", id)).thenReturn(content);
         when(library.content("github-202", id)).thenThrow(new ApiProblem(HttpStatus.NOT_FOUND, "当前空间中找不到此文档。"));
         when(library.content("demo", id)).thenThrow(new ApiProblem(HttpStatus.NOT_FOUND, "当前空间中找不到此文档。"));
+        when(library.contentPage("github-101", id, 1)).thenReturn(content);
+        when(library.contentPage("github-202", id, 1)).thenThrow(new ApiProblem(HttpStatus.NOT_FOUND, "当前文档中找不到此片段。"));
         mvc.perform(get("/api/workspaces/private/documents/{id}/content", id)).andExpect(status().isUnauthorized());
         mvc.perform(get("/api/workspaces/private/documents/{id}/content?owner=202", id).with(github(101)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.passages[0].text").value("仅账号可读"))
@@ -85,6 +87,14 @@ class WorkspaceSecurityTest {
                 .andExpect(status().isNotFound());
         mvc.perform(get("/api/workspaces/demo/documents/{id}/content", id)).andExpect(status().isNotFound());
         mvc.perform(get("/api/workspaces/demo/documents/{id}/content", "invalid")).andExpect(status().isBadRequest());
+        mvc.perform(get("/api/workspaces/private/documents/{id}/content?part=1", id).with(github(101)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.passages[0].part").value(1));
+        mvc.perform(get("/api/workspaces/private/documents/{id}/content?part=1", id).with(github(202)))
+                .andExpect(status().isNotFound());
+        mvc.perform(get("/api/workspaces/private/documents/{id}/content?part=0", id).with(github(101)))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get("/api/workspaces/private/documents/{id}/content?part=181", id).with(github(101)))
+                .andExpect(status().isBadRequest());
     }
 
     @Test
@@ -128,15 +138,15 @@ class WorkspaceSecurityTest {
                         .content(selection)).andExpect(status().isUnauthorized());
         mvc.perform(post("/api/workspaces/private/ask?owner=202").with(github(101)).with(csrf())
                         .contentType(MediaType.APPLICATION_JSON).content(selection)).andExpect(status().isOk());
-        verify(answers).stream("github-101", "有哪些规定？", List.of(first, second), Answers.Mode.SEARCH);
+        verify(answers).stream("github-101", "有哪些规定？", List.of(first, second), Answers.Mode.SEARCH, null);
         mvc.perform(post("/api/workspaces/private/ask?owner=101").with(github(202)).with(csrf())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"question\":\"P1\",\"documentIds\":[\"" + first + "\"],\"mode\":\"exact\"}"))
                 .andExpect(status().isOk());
-        verify(answers).stream("github-202", "P1", List.of(first), Answers.Mode.EXACT);
+        verify(answers).stream("github-202", "P1", List.of(first), Answers.Mode.EXACT, null);
         mvc.perform(post("/api/workspaces/demo/ask").with(csrf()).contentType(MediaType.APPLICATION_JSON)
                         .content("{\"question\":\"几点？\",\"documentId\":\"" + first + "\"}")).andExpect(status().isOk());
-        verify(answers).stream("demo", "几点？", List.of(first), Answers.Mode.ANSWER);
+        verify(answers).stream("demo", "几点？", List.of(first), Answers.Mode.ANSWER, null);
     }
 
     @Test
@@ -147,7 +157,9 @@ class WorkspaceSecurityTest {
                 "\"documentIds\":[null]",
                 "\"documentIds\":[\"invalid\"]",
                 "\"documentIds\":[" + ("\"" + id + "\",").repeat(30) + "\"" + id + "\"]",
-                "\"mode\":\"unknown\"");
+                "\"mode\":\"unknown\"",
+                "\"mode\":\"exact\",\"cursor\":\"invalid\"",
+                "\"mode\":\"search\",\"cursor\":\"4." + id + "\"");
         for (String arguments : invalid) {
             mvc.perform(post("/api/workspaces/demo/ask").with(csrf()).contentType(MediaType.APPLICATION_JSON)
                             .content("{\"question\":\"几点？\"," + arguments + "}"))
