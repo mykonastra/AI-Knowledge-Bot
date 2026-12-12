@@ -1,0 +1,88 @@
+package io.knowledgebot;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.Comparator;
+import java.util.List;
+
+import org.springframework.ai.embedding.EmbeddingModel;
+import org.springframework.boot.ApplicationArguments;
+import org.springframework.boot.ApplicationRunner;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Service;
+
+@Service
+final class DocumentLibrary implements ApplicationRunner {
+    private static final List<String> DEMO_FILES = List.of("版本发布规范.md", "生产故障分级.md", "回滚与恢复手册.md", "值班交接清单.md");
+    private static final int DOCUMENT_LIMIT = 30;
+    private static final int EMBEDDING_BATCH_SIZE = 16;
+    private final DocumentParser parser;
+    private final ChromaStore store;
+    private final EmbeddingModel embeddings;
+    private final InferenceGate inference;
+    private final KnowledgeSettings settings;
+
+    DocumentLibrary(DocumentParser parser, ChromaStore store, EmbeddingModel embeddings, InferenceGate inference,
+                    KnowledgeSettings settings) {
+        this.parser = parser;
+        this.store = store;
+        this.embeddings = embeddings;
+        this.inference = inference;
+        this.settings = settings;
+    }
+
+    @Override
+    public void run(ApplicationArguments args) throws IOException {
+        if (!settings.demoEnabled()) {
+            return;
+        }
+        for (String filename : DEMO_FILES) {
+            try (var stream = new ClassPathResource("demo/" + filename).getInputStream()) {
+                add("demo", filename, stream.readAllBytes());
+            }
+        }
+    }
+
+    List<ChromaStore.IndexedDocument> list(String workspace) {
+        return store.documents(workspace, null, DOCUMENT_LIMIT).stream()
+                .sorted(Comparator.comparing(ChromaStore.IndexedDocument::title)).toList();
+    }
+
+    ChromaStore.IndexedDocument add(String workspace, String originalName, byte[] bytes) {
+        String title = parser.title(originalName);
+        String identity = workspace + "\n" + title + "\n" + ChromaStore.sha256(bytes);
+        String docId = ChromaStore.sha256(identity.getBytes(StandardCharsets.UTF_8));
+        return inference.run(() -> {
+            var existing = store.documents(workspace, docId, 1);
+            if (!existing.isEmpty()) {
+                return existing.getFirst();
+            }
+            if (store.documents(workspace, null, DOCUMENT_LIMIT).size() == DOCUMENT_LIMIT) {
+                throw new ApiProblem(HttpStatus.CONFLICT, "此空间最多收录 30 份文档，请先删除不再使用的文档。");
+            }
+            var passages = parser.parse(title, bytes);
+            var vectors = new java.util.ArrayList<float[]>(passages.size());
+            for (int start = 0; start < passages.size(); start += EMBEDDING_BATCH_SIZE) {
+                List<String> texts = passages.subList(start, Math.min(start + EMBEDDING_BATCH_SIZE, passages.size())).stream()
+                        .map(passage -> title + "\n" + passage.section() + "\n" + passage.text()).toList();
+                vectors.addAll(embeddings.embed(texts));
+            }
+            var document = new ChromaStore.IndexedDocument(docId, title, passages.size(), bytes.length, Instant.now().toString());
+            // Compute every embedding before the single upsert, so indexing failures leave no partial document.
+            store.upsert(workspace, document, passages, vectors);
+            return document;
+        });
+    }
+
+    void remove(String workspace, String docId) {
+        inference.run(() -> {
+            if (store.documents(workspace, docId, 1).isEmpty()) {
+                throw new ApiProblem(HttpStatus.NOT_FOUND, "当前空间中找不到此文档。");
+            }
+            store.delete(workspace, docId);
+            return null;
+        });
+    }
+}

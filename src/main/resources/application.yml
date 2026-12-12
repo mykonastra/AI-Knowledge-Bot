@@ -1,0 +1,69 @@
+server:
+  port: ${PORT:8080}
+  forward-headers-strategy: none
+  servlet:
+    session:
+      timeout: 30m
+      cookie:
+        name: KB_SESSION
+        http-only: true
+        same-site: lax
+        secure: ${KB_SECURE_COOKIE:false}
+  error:
+    include-message: never
+    include-stacktrace: never
+    whitelabel:
+      enabled: false
+  tomcat:
+    threads:
+      max: 40
+    max-swallow-size: 8MB
+spring:
+  application:
+    name: ai-knowledge-bot
+  http:
+    client:
+      connect-timeout: 5s
+      read-timeout: 90s
+    reactiveclient:
+      connect-timeout: 5s
+      read-timeout: 120s
+  mvc:
+    async:
+      request-timeout: 180s
+  servlet:
+    multipart:
+      max-file-size: 6MB
+      max-request-size: 7MB
+  ai:
+    retry:
+      max-attempts: 1
+    ollama:
+      base-url: ${OLLAMA_BASE_URL:http://127.0.0.1:11434}
+      init:
+        pull-model-strategy: never
+      chat:
+        options:
+          model: ${OLLAMA_CHAT_MODEL:qwen2.5:1.5b}
+          temperature: 0.1
+          num-ctx: 4096
+          num-predict: 460
+          keep-alive: 1m
+      embedding:
+        options:
+          model: ${OLLAMA_EMBED_MODEL:qwen3-embedding:0.6b}
+          keep-alive: 1m
+logging:
+  level:
+    # Provider exceptions may carry request or response payloads with private text.
+    org.springframework.ai.retry: ERROR
+kb:
+  chroma-url: ${CHROMA_URL:http://127.0.0.1:8000}
+  demo-enabled: ${KB_DEMO_ENABLED:true}
+  retrieval-threshold: ${KB_RETRIEVAL_THRESHOLD:0.51}
+  public-origin: ${KB_PUBLIC_ORIGIN:http://localhost:8080}
+  oauth:
+    enabled: ${KB_OAUTH_ENABLED:false}
+    client-id: ${GITHUB_OAUTH_CLIENT_ID:}
+    client-secret: ${GITHUB_OAUTH_CLIENT_SECRET:}
+    allowed-ids: ${KB_ALLOWED_GITHUB_IDS:}

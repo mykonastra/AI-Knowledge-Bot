@@ -1,0 +1,27 @@
+services:
+  app:
+    ports: !reset []
+    environment:
+      KB_PUBLIC_ORIGIN: https://${KB_DOMAIN:?Set KB_DOMAIN in .env}
+      KB_SECURE_COOKIE: "true"
+      KB_DEMO_ENABLED: ${KB_DEMO_ENABLED:-false}
+
+  caddy:
+    image: caddy:2.11.2-alpine
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      KB_DOMAIN: ${KB_DOMAIN:?Set KB_DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+
+volumes:
+  caddy-data:
+  caddy-config:

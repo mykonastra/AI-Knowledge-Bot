@@ -1,0 +1,104 @@
+package io.knowledgebot;
+
+import java.util.List;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.availability.ApplicationAvailability;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.context.annotation.Import;
+import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.security.oauth2.client.registration.ClientRegistrationRepository;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
+
+import static org.hamcrest.Matchers.allOf;
+import static org.hamcrest.Matchers.containsString;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.oauth2Login;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@WebMvcTest(KnowledgeController.class)
+@Import({SecurityConfiguration.class, WorkspaceAccess.class})
+@EnableConfigurationProperties(KnowledgeSettings.class)
+@TestPropertySource(properties = {"kb.oauth.enabled=true", "kb.oauth.client-id=testing-client", "kb.oauth.client-secret=testing-only",
+        "kb.oauth.allowed-ids=101,202"})
+class WorkspaceSecurityTest {
+    @Autowired private MockMvc mvc;
+    @Autowired private ClientRegistrationRepository clients;
+    @MockitoBean private DocumentLibrary library;
+    @MockitoBean private Answers answers;
+    @MockitoBean private ChromaStore chroma;
+    @MockitoBean private ApplicationAvailability availability;
+
+    @Test
+    void guestCanReadDemoButNotPrivateFiles() throws Exception {
+        when(library.list("demo")).thenReturn(List.of());
+        mvc.perform(get("/api/workspaces/demo/documents")).andExpect(status().isOk());
+        mvc.perform(get("/api/workspaces/private/documents")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/session")).andExpect(status().isOk()).andExpect(jsonPath("$.csrfToken").isNotEmpty())
+                .andExpect(jsonPath("$.privateAccess").value(false));
+    }
+
+    @Test
+    void ownerIsDerivedFromGitHubIdRatherThanLoginOrRequestData() throws Exception {
+        when(library.list("github-101")).thenReturn(List.of(new ChromaStore.IndexedDocument("one", "内部手册.md", 2, 10, "now")));
+        when(library.list("github-202")).thenReturn(List.of());
+        mvc.perform(get("/api/workspaces/private/documents?owner=202").with(github(101)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$[0].title").value("内部手册.md"));
+        mvc.perform(get("/api/workspaces/private/documents?owner=101").with(github(202)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$").isEmpty());
+        mvc.perform(get("/api/workspaces/private/documents").with(github(303))).andExpect(status().isForbidden());
+    }
+
+    @Test
+    void deletionAndUploadRequireCsrfAndHavePrivateScope() throws Exception {
+        String id = "a".repeat(64);
+        var file = new MockMultipartFile("file", "notes.txt", "text/plain", new byte[]{65});
+        mvc.perform(delete("/api/workspaces/private/documents/{id}", id).with(github(101))).andExpect(status().isForbidden());
+        mvc.perform(multipart("/api/workspaces/private/documents").file(file).with(github(101))).andExpect(status().isForbidden());
+        mvc.perform(multipart("/api/workspaces/demo/documents").file(file).with(github(101)).with(csrf())).andExpect(status().isForbidden());
+        verify(library, never()).add(anyString(), anyString(), any(byte[].class));
+        verify(library, never()).remove(anyString(), anyString());
+        mvc.perform(delete("/api/workspaces/private/documents/{id}", id).with(github(101)).with(csrf())).andExpect(status().isNoContent());
+        verify(library).remove("github-101", id);
+    }
+
+    @Test
+    void oauthRedirectUsesFixedCallbackStateAndPkce() throws Exception {
+        mvc.perform(get("/oauth2/authorization/github").header("X-Forwarded-Host", "other.example"))
+                .andExpect(status().is3xxRedirection())
+                .andExpect(header().string("Location", allOf(containsString("https://github.com/login/oauth/authorize?"),
+                        containsString("state="), containsString("code_challenge="), containsString("code_challenge_method=S256"),
+                        containsString("redirect_uri=http://localhost:8080/login/oauth2/code/github"))));
+    }
+
+    @Test
+    void validatesQuestionsBeforeSearch() throws Exception {
+        mvc.perform(post("/api/workspaces/demo/ask").with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"question\":\" \"}"))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(answers);
+    }
+
+    private RequestPostProcessor github(long id) {
+        return oauth2Login().clientRegistration(clients.findByRegistrationId("github"))
+                .attributes(attributes -> { attributes.put("id", id); attributes.put("login", "same-display-name"); });
+    }
+}

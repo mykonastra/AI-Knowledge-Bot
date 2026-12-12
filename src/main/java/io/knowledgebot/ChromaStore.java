@@ -1,0 +1,136 @@
+package io.knowledgebot;
+
+import java.net.http.HttpClient;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.MediaType;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestClient;
+
+@Component
+final class ChromaStore {
+    private static final String COLLECTIONS = "/api/v2/tenants/default_tenant/databases/default_database/collections";
+    private final RestClient http;
+    private final String collectionName;
+    private volatile String collectionId;
+
+    ChromaStore(KnowledgeSettings settings, @Value("${spring.ai.ollama.embedding.options.model}") String model) {
+        var requestFactory = new JdkClientHttpRequestFactory(HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(3)).build());
+        requestFactory.setReadTimeout(Duration.ofSeconds(12));
+        http = RestClient.builder().requestFactory(requestFactory).baseUrl(settings.chromaUrl().toString()).build();
+        collectionName = "kb-v1-" + sha256(model.getBytes(StandardCharsets.UTF_8)).substring(0, 12);
+    }
+
+    record IndexedDocument(String id, String title, int chunks, long bytes, String indexedAt) {}
+    record Match(String documentId, String title, String section, int page, int part, String text, double distance) {}
+
+    List<IndexedDocument> documents(String workspace, String docId, int limit) {
+        Map<String, Object> filter = Map.of("$and", List.of(scope(workspace, docId), Map.of("part", 1)));
+        JsonNode rows = post(collection() + "/get", Map.of("where", filter, "limit", limit, "include", List.of("metadatas")));
+        List<IndexedDocument> documents = new ArrayList<>();
+        for (JsonNode metadata : rows.path("metadatas")) {
+            if (belongsTo(metadata, workspace, docId)) {
+                documents.add(new IndexedDocument(metadata.path("document_id").asText(), metadata.path("title").asText(),
+                        metadata.path("parts").asInt(), metadata.path("bytes").asLong(), metadata.path("indexed_at").asText()));
+            }
+        }
+        return documents;
+    }
+
+    void upsert(String workspace, IndexedDocument document, List<DocumentParser.Passage> passages, List<float[]> embeddings) {
+        List<String> ids = new ArrayList<>();
+        List<String> texts = new ArrayList<>();
+        List<Map<String, Object>> metadata = new ArrayList<>();
+        for (var passage : passages) {
+            ids.add(document.id() + "-" + passage.part());
+            texts.add(passage.text());
+            metadata.add(Map.of("workspace", workspace, "document_id", document.id(), "title", document.title(),
+                    "part", passage.part(), "parts", document.chunks(), "bytes", document.bytes(),
+                    "section", passage.section(), "page", passage.page(), "indexed_at", document.indexedAt()));
+        }
+        post(collection() + "/upsert", Map.of("ids", ids, "documents", texts, "metadatas", metadata, "embeddings", embeddings));
+    }
+
+    List<Match> query(String workspace, String docId, float[] embedding, int topK) {
+        JsonNode response = post(collection() + "/query", Map.of("where", scope(workspace, docId),
+                "n_results", topK, "query_embeddings", List.of(embedding), "include", List.of("metadatas", "documents", "distances")));
+        JsonNode metadata = response.path("metadatas").path(0);
+        JsonNode texts = response.path("documents").path(0);
+        JsonNode distances = response.path("distances").path(0);
+        List<Match> matches = new ArrayList<>();
+        for (int index = 0; index < metadata.size(); index++) {
+            JsonNode row = metadata.path(index);
+            double distance = distances.path(index).asDouble(Double.POSITIVE_INFINITY);
+            String text = texts.path(index).asText("");
+            if (belongsTo(row, workspace, docId) && Double.isFinite(distance) && !text.isBlank()) {
+                matches.add(new Match(row.path("document_id").asText(), row.path("title").asText(),
+                        row.path("section").asText(), row.path("page").asInt(), row.path("part").asInt(), text, distance));
+            }
+        }
+        return matches;
+    }
+
+    void delete(String workspace, String docId) {
+        post(collection() + "/delete", Map.of("where", scope(workspace, docId)));
+    }
+
+    boolean healthy() {
+        JsonNode result = http.get().uri("/api/v2/heartbeat").retrieve().body(JsonNode.class);
+        return result != null && result.path("nanosecond heartbeat").isNumber();
+    }
+
+    private Map<String, Object> scope(String workspace, String docId) {
+        if (docId == null) {
+            return Map.of("workspace", workspace);
+        }
+        return Map.of("$and", List.of(Map.of("workspace", workspace), Map.of("document_id", docId)));
+    }
+
+    private boolean belongsTo(JsonNode metadata, String workspace, String docId) {
+        return workspace.equals(metadata.path("workspace").asText())
+                && (docId == null || docId.equals(metadata.path("document_id").asText()));
+    }
+
+    private String collection() {
+        if (collectionId == null) {
+            initializeCollection();
+        }
+        return COLLECTIONS + "/" + collectionId;
+    }
+
+    private synchronized void initializeCollection() {
+        if (collectionId == null) {
+            JsonNode response = post(COLLECTIONS, Map.of("name", collectionName, "get_or_create", true,
+                    "configuration", Map.of("hnsw", Map.of("space", "cosine"))));
+            collectionId = java.util.UUID.fromString(response.path("id").asText()).toString();
+        }
+    }
+
+    private JsonNode post(String uri, Object body) {
+        JsonNode response = http.post().uri(uri).contentType(MediaType.APPLICATION_JSON).body(body)
+                .retrieve().body(JsonNode.class);
+        if (response == null) {
+            throw new IllegalStateException("Empty Chroma response");
+        }
+        return response;
+    }
+
+    static String sha256(byte[] value) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value));
+        } catch (NoSuchAlgorithmException exception) {
+            throw new IllegalStateException("SHA-256 unavailable", exception);
+        }
+    }
+}

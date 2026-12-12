@@ -1,0 +1,97 @@
+name: ai-knowledge-bot
+
+services:
+  chroma:
+    image: chromadb/chroma:1.5.9
+    environment:
+      ANONYMIZED_TELEMETRY: "false"
+      RAYON_NUM_THREADS: "2"
+      TOKIO_WORKER_THREADS: "2"
+    volumes:
+      - chroma-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -ec
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/8000
+          printf 'GET /api/v2/heartbeat HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3
+          IFS= read -r status <&3
+          [[ "$$status" == 'HTTP/1.1 200 '* ]]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:0.18.3
+    environment:
+      OLLAMA_NO_CLOUD: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_KEEP_ALIVE: 1m
+    volumes:
+      - ollama-models:/root/.ollama
+    healthcheck:
+      test: ["CMD-SHELL", "OLLAMA_HOST=http://127.0.0.1:11434 ollama list >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  ollama-models:
+    image: ollama/ollama:0.18.3
+    depends_on:
+      ollama:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        ollama pull "$$OLLAMA_EMBED_MODEL"
+        ollama pull "$$OLLAMA_CHAT_MODEL"
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+      OLLAMA_CHAT_MODEL: ${OLLAMA_CHAT_MODEL:-qwen2.5:1.5b}
+      OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-qwen3-embedding:0.6b}
+
+  app:
+    build: .
+    depends_on:
+      chroma:
+        condition: service_healthy
+      ollama-models:
+        condition: service_completed_successfully
+    environment:
+      CHROMA_URL: http://chroma:8000
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_CHAT_MODEL: ${OLLAMA_CHAT_MODEL:-qwen2.5:1.5b}
+      OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-qwen3-embedding:0.6b}
+      KB_RETRIEVAL_THRESHOLD: ${KB_RETRIEVAL_THRESHOLD:-0.51}
+      KB_DEMO_ENABLED: ${KB_DEMO_ENABLED:-true}
+      KB_OAUTH_ENABLED: ${KB_OAUTH_ENABLED:-false}
+      KB_ALLOWED_GITHUB_IDS: ${KB_ALLOWED_GITHUB_IDS:-}
+      GITHUB_OAUTH_CLIENT_ID: ${GITHUB_OAUTH_CLIENT_ID:-}
+      GITHUB_OAUTH_CLIENT_SECRET: ${GITHUB_OAUTH_CLIENT_SECRET:-}
+      KB_PUBLIC_ORIGIN: ${KB_PUBLIC_ORIGIN:-http://localhost:${APP_PORT:-8080}}
+      KB_SECURE_COOKIE: ${KB_SECURE_COOKIE:-false}
+      JAVA_TOOL_OPTIONS: -Xmx320m -XX:ActiveProcessorCount=2 -XX:+ExitOnOutOfMemoryError
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "bash /app/healthcheck.sh"]
+      start_period: 90s
+      interval: 10s
+      timeout: 8s
+      retries: 15
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 640m
+    restart: unless-stopped
+
+volumes:
+  chroma-data:
+  ollama-models:

@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="在可控环境中检索文档、提出问题并核对回答引用。">
+    <meta name="theme-color" content="#f5f7fb">
+    <link rel="icon" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=">
+    <link rel="stylesheet" href="/app.css">
+    <script src="/app.js" defer></script>
+    <title>知库 | AI-Knowledge-Bot</title>
+</head>
+<body>
+<header class="topbar">
+    <div class="brand" aria-label="知库 AI-Knowledge-Bot">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <div><strong>知库</strong><small>AI-Knowledge-Bot</small></div>
+    </div>
+    <div class="top-actions">
+        <span class="reachability" id="reachability" data-state="checking"><i></i><span>连接中</span></span>
+        <a class="button outline" id="login" href="/oauth2/authorization/github" hidden>使用 GitHub 登录</a>
+        <span class="username" id="username" hidden></span>
+        <button class="button outline" id="logout" type="button" hidden>退出登录</button>
+    </div>
+</header>
+
+<div class="workbench">
+    <aside class="library" aria-label="知识库资料">
+        <button type="button" class="mobile-library-toggle" id="library-toggle" aria-expanded="false" aria-controls="library-content">知识空间与文档<span aria-hidden="true">⌄</span></button>
+        <div class="library-content" id="library-content">
+            <h2>知识空间</h2>
+            <div class="workspace-select" role="group" aria-label="切换知识空间">
+                <button class="workspace-tab" id="demo-tab" type="button" aria-pressed="false" hidden><span class="space-icon book" aria-hidden="true"></span><span>公开演示</span></button>
+                <button class="workspace-tab" id="private-tab" type="button" aria-pressed="false"><span class="space-icon lock" aria-hidden="true"></span><span>私有空间</span></button>
+            </div>
+            <div class="library-divider"></div>
+            <div class="library-label">
+                <h2>文档</h2>
+                <span class="document-count" id="document-count"></span>
+                <button class="button upload-button" id="upload" type="button" hidden>＋ 上传</button>
+            </div>
+            <input id="file" type="file" accept=".md,.txt,.pdf,text/plain,text/markdown,application/pdf" hidden>
+            <p class="library-hint" id="library-hint">正在加载文档列表。</p>
+            <ul class="document-list" id="document-list" aria-label="选择检索范围"></ul>
+            <p class="library-status" id="library-status" role="status"></p>
+        </div>
+    </aside>
+
+    <main class="chat" aria-label="知识库问答">
+        <div class="chat-heading">
+            <div class="chat-scope"><span id="active-scope">知识库问答</span><span class="scope-divider"></span><span id="active-document">全部文档</span></div>
+            <button type="button" id="reset-chat" class="button small" disabled>＋ 新提问</button>
+        </div>
+        <div class="thread" id="thread" tabindex="0" aria-label="问答记录">
+            <section class="welcome" id="welcome">
+                <div class="welcome-intro">
+                    <div class="welcome-copy">
+                        <p class="context-label" id="context-label">发布与应急运维</p>
+                        <h1 id="welcome-title">从资料中找到答案</h1>
+                        <p id="welcome-description">查询版本发布、生产值班和故障处理流程。回答会附上引用，右侧可以核对文档原文。</p>
+                    </div>
+                    <div class="index-illustration" aria-hidden="true">
+                        <div class="illustration-grid"></div>
+                        <div class="paper paper-far"></div><div class="paper paper-middle"></div>
+                        <div class="paper paper-front"><b></b><i></i><i></i><i></i><em></em></div>
+                        <span class="lens"></span>
+                    </div>
+                </div>
+                <div class="suggestions" id="suggestions" hidden>
+                    <h2>试着问</h2>
+                    <div class="suggestion-grid">
+                        <button type="button" class="suggestion" data-question="常规生产发布窗口是什么时候？">常规生产发布窗口是什么时候？<span aria-hidden="true">↗</span></button>
+                        <button type="button" class="suggestion" data-question="P1 故障需要在多久内确认，多久同步一次进展？">P1 故障响应和同步时限是什么？<span aria-hidden="true">↗</span></button>
+                        <button type="button" class="suggestion" data-question="发布后核心接口错误率达到什么条件需要回滚？">什么时候需要回滚版本？<span aria-hidden="true">↗</span></button>
+                        <button type="button" class="suggestion" data-question="工作日几点进行值班交接？">工作日几点交班？<span aria-hidden="true">↗</span></button>
+                    </div>
+                </div>
+                <a class="button primary" id="welcome-login" href="/oauth2/authorization/github" hidden>使用 GitHub 登录</a>
+            </section>
+            <div class="turns" id="turns" hidden></div>
+        </div>
+        <div class="composer-area">
+            <form class="composer" id="ask-form">
+                <label class="visually-hidden" for="question">输入问题</label>
+                <textarea id="question" rows="2" maxlength="500" placeholder="输入你想核对的问题…" disabled></textarea>
+                <div class="composer-actions">
+                    <span class="model" id="model" title="当前本地生成模型"></span>
+                    <span class="character-count" id="character-count" aria-hidden="true">0 / 500</span>
+                    <button type="submit" class="button send" id="ask" disabled>发送 <span aria-hidden="true">↑</span></button>
+                    <button type="button" class="button outline" id="stop" hidden>停止生成</button>
+                </div>
+            </form>
+            <div class="composer-caption"><span id="privacy-caption">文档与问答由本地服务处理</span><span>Enter 发送，Shift + Enter 换行</span></div>
+        </div>
+    </main>
+
+    <aside class="evidence" id="evidence" aria-labelledby="evidence-title">
+        <div class="evidence-heading"><span class="evidence-icon" aria-hidden="true"><i></i><i></i><i></i></span><h2 id="evidence-title">参考依据</h2><span class="result-count" id="result-count" hidden></span></div>
+        <p class="evidence-tip" id="evidence-tip">提问后可以在这里查看检索到的片段，并核对回答中的引用。</p>
+        <div class="evidence-placeholder" id="evidence-placeholder" aria-hidden="true"><i></i><i></i><i></i></div>
+        <div class="sources" id="sources"></div>
+    </aside>
+</div>
+
+<dialog id="delete-dialog" aria-labelledby="delete-heading">
+    <h2 id="delete-heading">删除文档</h2>
+    <p id="delete-message"></p>
+    <form method="dialog" class="dialog-actions">
+        <button class="button outline" value="cancel" autofocus>取消</button>
+        <button class="button danger" value="delete">删除文档</button>
+    </form>
+</dialog>
+<div id="announcement" class="visually-hidden" aria-live="polite"></div>
+</body>
+</html>

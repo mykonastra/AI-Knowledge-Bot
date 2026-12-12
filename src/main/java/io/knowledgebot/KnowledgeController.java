@@ -1,0 +1,132 @@
+package io.knowledgebot;
+
+import java.io.IOException;
+import java.net.http.HttpClient;
+import java.time.Duration;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Size;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.availability.ApplicationAvailability;
+import org.springframework.boot.availability.ReadinessState;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.http.codec.ServerSentEvent;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.oauth2.client.authentication.OAuth2AuthenticationToken;
+import org.springframework.security.web.csrf.CsrfToken;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.ResponseStatus;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.multipart.MultipartFile;
+import reactor.core.publisher.Flux;
+
+@RestController
+final class KnowledgeController {
+    private static final String DOCUMENT_PATH = "/api/workspaces/{scope}/documents";
+    private static final String PRIVATE_DOCUMENT_PATH = "/api/workspaces/private/documents";
+    private static final String DOCUMENT_ID = "[a-f0-9]{64}";
+    private final KnowledgeSettings settings;
+    private final WorkspaceAccess access;
+    private final DocumentLibrary library;
+    private final Answers answers;
+    private final ChromaStore chroma;
+    private final RestClient ollama;
+    private final String chatModel;
+    private final String embeddingModel;
+    private final ApplicationAvailability availability;
+
+    KnowledgeController(KnowledgeSettings settings, WorkspaceAccess access, DocumentLibrary library, Answers answers,
+                        ChromaStore chroma, ApplicationAvailability availability,
+                        @Value("${spring.ai.ollama.base-url}") String ollamaBase,
+                        @Value("${spring.ai.ollama.chat.options.model}") String chatModel,
+                        @Value("${spring.ai.ollama.embedding.options.model}") String embeddingModel) {
+        this.settings = settings;
+        this.access = access;
+        this.library = library;
+        this.answers = answers;
+        this.chroma = chroma;
+        this.chatModel = chatModel;
+        this.embeddingModel = embeddingModel;
+        this.availability = availability;
+        var requests = new JdkClientHttpRequestFactory(HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build());
+        requests.setReadTimeout(Duration.ofSeconds(3));
+        ollama = RestClient.builder().requestFactory(requests).baseUrl(ollamaBase).build();
+    }
+
+    record Session(boolean demoEnabled, boolean githubLogin, boolean privateAccess, String username, String model,
+                   String csrfHeader, String csrfToken) {}
+
+    record Question(@NotBlank @Size(max = 500) String question, @Pattern(regexp = DOCUMENT_ID) String documentId) {}
+
+    @GetMapping("/api/session")
+    Session session(Authentication authentication, CsrfToken csrf) {
+        boolean privateAccess = access.userId(authentication) != null;
+        String username = privateAccess ? ((OAuth2AuthenticationToken) authentication).getPrincipal().getAttribute("login") : null;
+        boolean canAsk = settings.demoEnabled() || privateAccess;
+        return new Session(settings.demoEnabled(), settings.oauth().enabled(), privateAccess, username, chatModel,
+                canAsk ? csrf.getHeaderName() : null, canAsk ? csrf.getToken() : null);
+    }
+
+    @GetMapping(DOCUMENT_PATH)
+    List<ChromaStore.IndexedDocument> documents(@PathVariable String scope, Authentication authentication) {
+        return library.list(access.workspace(scope, authentication));
+    }
+
+    @PostMapping(path = PRIVATE_DOCUMENT_PATH, consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    ChromaStore.IndexedDocument upload(@RequestParam("file") MultipartFile file, Authentication authentication) throws IOException {
+        String workspace = access.workspace("private", authentication);
+        if (file.isEmpty()) {
+            throw new ApiProblem(HttpStatus.UNPROCESSABLE_ENTITY, "请选择包含文本的文件。");
+        }
+        return library.add(workspace, file.getOriginalFilename(), file.getBytes());
+    }
+
+    @DeleteMapping(PRIVATE_DOCUMENT_PATH + "/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void delete(@PathVariable @Pattern(regexp = DOCUMENT_ID) String id, Authentication authentication) {
+        library.remove(access.workspace("private", authentication), id);
+    }
+
+    @PostMapping(path = "/api/workspaces/{scope}/ask", consumes = MediaType.APPLICATION_JSON_VALUE,
+            produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    ResponseEntity<Flux<ServerSentEvent<Object>>> ask(@PathVariable String scope, @Valid @RequestBody Question question,
+                                                      Authentication authentication) {
+        String workspace = access.workspace(scope, authentication);
+        return ResponseEntity.ok().header("X-Accel-Buffering", "no")
+                .body(answers.stream(workspace, question.question().strip(), question.documentId()));
+    }
+
+    @GetMapping("/healthz")
+    ResponseEntity<Map<String, String>> health() {
+        boolean ready = false;
+        if (availability.getReadinessState() == ReadinessState.ACCEPTING_TRAFFIC) {
+            try {
+                JsonNode tags = ollama.get().uri("/api/tags").retrieve().body(JsonNode.class);
+                var availableModels = new HashSet<String>();
+                if (tags != null) {
+                    tags.path("models").forEach(model -> availableModels.add(model.path("name").asText()));
+                }
+                ready = availableModels.contains(chatModel) && availableModels.contains(embeddingModel) && chroma.healthy();
+            } catch (RuntimeException exception) {
+                // A dependency is unreachable. Health reports only readiness, with no internal endpoint details.
+            }
+        }
+        return ResponseEntity.status(ready ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE)
+                .body(Map.of("status", ready ? "up" : "unavailable"));
+    }
+}

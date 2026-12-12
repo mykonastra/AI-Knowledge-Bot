@@ -1,0 +1,71 @@
+import assert from 'node:assert/strict';
+
+const base = new URL(process.argv[2] ?? 'http://localhost:8080');
+const request = (path, options) => fetch(new URL(path, base), {
+    signal: AbortSignal.timeout(175_000),
+    ...options
+});
+
+const health = await request('/healthz');
+assert.equal(health.status, 200);
+const sessionResponse = await request('/api/session');
+assert.equal(sessionResponse.status, 200);
+const session = await sessionResponse.json();
+assert.equal(session.demoEnabled, true, '此验收脚本需要公开演示。');
+assert.ok(session.csrfToken && session.csrfHeader, '缺少会话 CSRF 信息。');
+const cookie = sessionResponse.headers.get('set-cookie')?.split(';')[0];
+assert.ok(cookie?.startsWith('KB_SESSION='));
+assert.equal((await request('/api/workspaces/private/documents')).status, 401);
+
+const list = await request('/api/workspaces/demo/documents');
+assert.equal(list.status, 200);
+const documents = await list.json();
+assert.equal(documents.length, 4);
+const release = documents.find(doc => doc.title === '版本发布规范.md');
+assert.ok(release);
+
+function ask(question, documentId, includeCsrf = true) {
+    const headers = { Cookie: cookie, 'Content-Type': 'application/json', Accept: 'text/event-stream' };
+    if (includeCsrf) headers[session.csrfHeader] = session.csrfToken;
+    return request('/api/workspaces/demo/ask', { method: 'POST', headers, body: JSON.stringify({ question, documentId }) });
+}
+
+async function events(response) {
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /^text\/event-stream/);
+    assert.equal(response.headers.get('x-accel-buffering'), 'no');
+    const result = (await response.text()).trimEnd().split(/\r?\n\r?\n/).map(frame => {
+        const lines = frame.split(/\r?\n/);
+        const name = lines.find(line => line.startsWith('event:'))?.slice(6).trim();
+        const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
+        return { name, data: JSON.parse(data) };
+    });
+    assert.equal(result[0].name, 'status');
+    assert.equal(result.at(-1).name, 'done', JSON.stringify(result.at(-1)));
+    return result;
+}
+
+assert.equal((await ask('P1 需要多久确认？', null, false)).status, 403);
+
+const p1 = await events(await ask('P1 故障需要在多久内确认，多久同步一次进展？', null));
+const p1Tokens = p1.filter(event => event.name === 'token');
+const p1Text = p1Tokens.map(event => event.data.text).join('');
+assert.ok(p1Tokens.length > 1, '应收到多个 token 事件。');
+assert.match(p1Text, /10\s*分钟/);
+assert.match(p1Text, /30\s*分钟/);
+assert.equal(p1.at(-1).data.outcome, 'answered');
+assert.ok(p1.at(-1).data.cited.some(number =>
+    p1.find(event => event.name === 'sources').data.some(source => source.number === number && source.title === '生产故障分级.md')));
+console.log(`通用检索与引用通过（${p1Tokens.length} 个 token 事件）`);
+
+const scoped = await events(await ask('常规生产发布窗口是什么时候？', release.id));
+const scopedSources = scoped.find(event => event.name === 'sources').data;
+assert.ok(scopedSources.length > 0 && scopedSources.every(source => source.documentId === release.id));
+assert.equal(scoped.at(-1).data.outcome, 'answered');
+assert.match(scoped.filter(event => event.name === 'token').map(event => event.data.text).join(''), /14:00/);
+console.log('指定文档检索与发布窗口回答通过');
+
+const unrelated = await events(await ask('土星环的主要化学成分是什么？', null));
+assert.equal(unrelated.at(-1).data.outcome, 'insufficient');
+assert.equal(unrelated.filter(event => event.name === 'token').length, 0, '缺少证据时不应调生成模型。');
+console.log('无证据拒答、CSRF 和匿名私有访问检查通过');
