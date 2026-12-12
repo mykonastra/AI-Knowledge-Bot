@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -101,7 +102,7 @@ final class Answers {
                         Flux.just(event("status", Map.of("stage", "retrieving"))),
                         Mono.fromCallable(() -> inference.lookup(() -> mode == Mode.EXACT
                                         ? findOriginal(workspace, request.question(), request.documentIds(), request.cursor())
-                                        : retrieve(workspace, context, request.documentIds())))
+                                        : retrieve(workspace, context, request.documentIds(), mode)))
                                 .subscribeOn(Schedulers.boundedElastic())
                                 .flatMapMany(found -> mode == Mode.ANSWER ? answer(context, found, request.streamDraft()) : search(found)))
                 .onErrorResume(ApiProblem.class, error -> Flux.just(event("failure",
@@ -168,9 +169,16 @@ final class Answers {
         return List.copyOf(hits);
     }
 
-    private Retrieval retrieve(String workspace, QuestionContext context, List<String> documentIds) {
+    private Retrieval retrieve(String workspace, QuestionContext context, List<String> documentIds, Mode mode) {
         String question = context.retrievalText();
         var requestedCodes = context.requiredCodes();
+        if (mode == Mode.SEARCH && requestedCodes.contains(context.question().toLowerCase(Locale.ROOT))) {
+            var criterion = TextSearch.exact(context.question());
+            var hits = exactSources(store.findText(workspace, documentIds, criterion.storagePattern(), MAX_SOURCES), criterion);
+            if (!hits.isEmpty()) {
+                return new Retrieval(hits, Set.of());
+            }
+        }
         var vector = embeddings.embedIfNeeded(workspace, question, () -> store.hasDocuments(workspace, documentIds));
         if (vector.isEmpty()) {
             return new Retrieval(List.of(), requestedCodes);
@@ -188,9 +196,7 @@ final class Answers {
         var chosen = new ArrayList<ChromaStore.Match>(MAX_SOURCES);
         coverCodes(candidatesByRelevance, requiredCodes, chosen);
         if (!requiredCodes.isEmpty() && chosen.size() < MAX_SOURCES) {
-            // A relevant number may have ranked below the semantic similarity threshold.
-            var originals = store.findText(workspace, documentIds, TextSearch.anyCode(requiredCodes), EXACT_CANDIDATES);
-            coverCodes(originals, requiredCodes, chosen);
+            coverOriginalCodes(workspace, documentIds, requiredCodes, chosen);
         }
         if (requiredCodes.isEmpty()) {
             for (var match : candidatesByRelevance) {
@@ -206,6 +212,26 @@ final class Answers {
             }
         }
         return new Retrieval(numbered(chosen), requiredCodes);
+    }
+
+    private void coverOriginalCodes(String workspace, List<String> documentIds, Set<String> missing,
+                                    List<ChromaStore.Match> chosen) {
+        boolean multipleCodes = missing.size() > 1;
+        var originals = store.findText(workspace, documentIds, TextSearch.anyCode(missing), EXACT_CANDIDATES);
+        coverCodes(originals, missing, chosen);
+        if (!multipleCodes || originals.size() < EXACT_CANDIDATES) {
+            return;
+        }
+        // A common identifier can fill the shared result window before a rarer one appears.
+        for (String code : missing.stream().limit(MAX_SOURCES).toList()) {
+            if (chosen.size() == MAX_SOURCES) {
+                return;
+            }
+            if (missing.contains(code)) {
+                var focused = store.findText(workspace, documentIds, TextSearch.anyCode(List.of(code)), MAX_SOURCES);
+                coverCodes(focused, missing, chosen);
+            }
+        }
     }
 
     private void coverCodes(List<ChromaStore.Match> candidates, Set<String> missing, List<ChromaStore.Match> chosen) {
@@ -266,7 +292,21 @@ final class Answers {
         if (sources.isEmpty()) {
             return Flux.just(matchEvent, event("replace", Map.of("text", NO_EVIDENCE)), done("insufficient", Set.of()));
         }
-        return Flux.concat(Flux.just(matchEvent), inference.stream(() -> generate(context, sources, streamDraft)));
+        var response = inference.stream(() -> generate(context, sources, streamDraft))
+                .onErrorResume(Exception.class, error -> generationFallback(error, sources));
+        return Flux.concat(Flux.just(matchEvent), response);
+    }
+
+    private Flux<ServerSentEvent<Object>> generationFallback(Exception error, List<Source> sources) {
+        if (error instanceof ApiProblem problem) {
+            return problem.status() == HttpStatus.TOO_MANY_REQUESTS
+                    ? originalExcerpts(sources, "modelBusy") : Flux.error(problem);
+        }
+        if (error instanceof CancellationException) {
+            return Flux.error(error);
+        }
+        LOG.warn("Answer generation failed ({})", error.getClass().getSimpleName());
+        return originalExcerpts(sources, "generationUnavailable");
     }
 
     private Flux<ServerSentEvent<Object>> generate(QuestionContext context, List<Source> sources, boolean streamDraft) {
@@ -355,10 +395,16 @@ final class Answers {
     }
 
     private Flux<ServerSentEvent<Object>> originalExcerpts(List<Source> supportingSources) {
+        return originalExcerpts(supportingSources, null);
+    }
+
+    private Flux<ServerSentEvent<Object>> originalExcerpts(List<Source> supportingSources, String fallback) {
         String excerpts = supportingSources.stream().map(source -> source.excerpt() + "[" + source.number() + "]")
                 .collect(Collectors.joining("\n\n"));
         Set<Integer> cited = supportingSources.stream().map(Source::number).collect(Collectors.toCollection(LinkedHashSet::new));
-        return Flux.just(event("replace", Map.of("text", excerpts)), done("excerpt", cited));
+        var completion = fallback == null ? done("excerpt", cited)
+                : event("done", Map.of("outcome", "excerpt", "cited", cited, "fallback", fallback));
+        return Flux.just(event("replace", Map.of("text", excerpts)), completion);
     }
 
     private boolean introducesUnsupportedNumber(String draft, List<Source> supportingSources) {

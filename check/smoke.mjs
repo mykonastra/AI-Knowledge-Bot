@@ -123,11 +123,13 @@ assert.ok(compoundSections.includes('P1 故障响应') && compoundSections.inclu
 assert.ok(!compoundSections.some(heading => heading.includes('P2')));
 console.log('多文档原文检索、范围切换及 P1 复盘小节回归通过');
 
-const literal = await events(await ask('p1', { documentIds: [release.id, incidents.id], mode: 'exact' }));
-assert.deepEqual(literal.map(event => event.name), ['status', 'sources', 'done']);
-assert.equal(literal.at(-1).data.outcome, 'matched');
-assert.ok(literal[1].data.length > 0 && literal[1].data.every(source =>
-    source.documentId === incidents.id && source.excerpt.slice(source.match.start, source.match.end) === 'P1'));
+for (const mode of ['exact', 'search']) {
+    const literal = await events(await ask('p1', { documentIds: [release.id, incidents.id], mode }));
+    assert.deepEqual(literal.map(event => event.name), ['status', 'sources', 'done']);
+    assert.equal(literal.at(-1).data.outcome, 'matched');
+    assert.ok(literal[1].data.length > 0 && literal[1].data.every(source =>
+        source.documentId === incidents.id && source.excerpt.slice(source.match.start, source.match.end) === 'P1'));
+}
 const percentage = await events(await ask('2%', { documentId: rollback.id, mode: 'exact' }));
 assert.ok(percentage[1].data.some(source => source.excerpt.slice(source.match.start, source.match.end) === '2%'));
 const absentLiteral = await events(await ask('.*', { mode: 'exact' }));
@@ -141,7 +143,7 @@ for (const code of ['P4', 'P10']) {
     assert.match(missingCode[2].data.text, new RegExp(code, 'i'));
     assert.equal(missingCode.at(-1).data.outcome, 'insufficient');
 }
-console.log('精确查找、高亮偏移、字面标点及无依据编号拒答通过');
+console.log('编号直查、精确查找、高亮偏移、字面标点及无依据编号拒答通过');
 
 const unrelated = await events(await ask('土星环的主要化学成分是什么？'));
 assert.equal(unrelated.at(-1).data.outcome, 'insufficient');

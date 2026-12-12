@@ -4,6 +4,7 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.IntStream;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.knowledgebot.Answers.Mode;
@@ -75,6 +76,37 @@ class AnswersTest {
     }
 
     @Test
+    void aStandaloneCodeUsesScopedExactEvidenceEvenWhileTheModelIsBusy() {
+        var documents = List.of("manual");
+        when(store.findText("github-101", documents, TextSearch.exact("p1").storagePattern(), 4))
+                .thenReturn(List.of(
+                        new ChromaStore.Match("manual", "手册", "故障", 0, 1, "P10 在当日处理。", Double.NaN),
+                        new ChromaStore.Match("manual", "手册", "故障", 0, 2, "P1 在十分钟内确认。", Double.NaN)));
+
+        var result = inference.run(() -> events("p1", documents, Mode.SEARCH));
+
+        assertThat(result.get(1).data().toString()).contains("P1 在十分钟内确认", "Range[start=0, end=2]")
+                .doesNotContain("P10");
+        assertThat(result.getLast().data().toString()).contains("outcome=matched");
+        verifyNoInteractions(embeddings, chat);
+    }
+
+    @Test
+    void aCodeWithoutAnExactBodyMatchCanStillMatchTheSectionNameSemantically() {
+        var documents = List.of("manual");
+        when(store.hasDocuments("github-101", documents)).thenReturn(true);
+        when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
+        when(store.query(eq("github-101"), eq(documents), any(float[].class), eq(8))).thenReturn(List.of(
+                new ChromaStore.Match("manual", "手册", "P1 故障", 0, 1, "十分钟内确认。", 0.25)));
+
+        var result = events("p1", documents, Mode.SEARCH);
+
+        assertThat(result.get(1).data().toString()).contains("P1 故障", "十分钟内确认");
+        assertThat(result.getLast().data().toString()).contains("outcome=matched");
+        verify(embeddings).embed(anyString());
+    }
+
+    @Test
     void exactSearchUsesIndexAndValidatesTheHighlightWithoutEitherModel() {
         var scope = List.of("doc-a", "doc-b");
         when(store.indexVersion("github-101")).thenReturn("revision-one");
@@ -130,6 +162,36 @@ class AnswersTest {
         });
         verify(embeddings).embed(anyString());
         verifyNoInteractions(chat);
+    }
+
+    @Test
+    void busyGenerationReturnsTheRetrievedExcerptsAndTheirCitations() {
+        retrievedMatch(0.25);
+        events("几点交班？", List.of("doc"), Mode.SEARCH);
+
+        var result = inference.run(this::events);
+
+        assertThat(result).extracting(ServerSentEvent::event).containsExactly("status", "sources", "replace", "done");
+        assertThat(result.get(2).data().toString()).contains("工作日 17:30 进行交接。[1]");
+        assertThat(result.getLast().data().toString()).contains("outcome=excerpt", "cited=[1]", "fallback=modelBusy");
+        verifyNoInteractions(chat);
+    }
+
+    @Test
+    void generationFailureReplacesAPartialDraftWithCitedExcerpts() {
+        retrievedMatch(0.25);
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.concat(
+                Flux.just(reply("{\"answer\":\"草稿中的错误时间")),
+                Flux.error(new IllegalStateException("private provider payload"))));
+
+        var result = events();
+
+        assertThat(result).extracting(ServerSentEvent::event)
+                .containsExactly("status", "sources", "status", "token", "replace", "done");
+        assertThat(result.get(4).data().toString()).contains("工作日 17:30 进行交接。[1]").doesNotContain("错误时间");
+        assertThat(result.getLast().data().toString()).contains("outcome=excerpt", "fallback=generationUnavailable");
+        assertThat(result.toString()).doesNotContain("private provider payload");
+        assertThat(inference.run(() -> "available")).isEqualTo("available");
     }
 
     @Test
@@ -233,6 +295,27 @@ class AnswersTest {
         var events = events("P10 故障多久确认？", List.of(), Mode.ANSWER);
         assertThat(events.get(1).data().toString()).contains("45 分钟").doesNotContain("10 分钟内确认");
         assertThat(events.getLast().data().toString()).contains("outcome=answered");
+    }
+
+    @Test
+    void aFrequentCodeCannotFillTheWindowAndHideTheOtherCode() {
+        var documents = List.of("manual");
+        when(store.hasDocuments("github-101", documents)).thenReturn(true);
+        when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
+        var frequent = IntStream.rangeClosed(1, 16)
+                .mapToObj(part -> new ChromaStore.Match("manual", "手册", "常见告警", 0, part,
+                        "ERR-301 记录变更单。", Double.NaN)).toList();
+        when(store.findText("github-101", documents, TextSearch.anyCode(List.of("err-301", "err-302")), 16))
+                .thenReturn(frequent);
+        when(store.findText("github-101", documents, TextSearch.anyCode(List.of("err-302")), 4)).thenReturn(List.of(
+                new ChromaStore.Match("manual", "手册", "稀有告警", 0, 18, "ERR-302 保留链路抓包。", Double.NaN)));
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(
+                reply("{\"answer\":\"ERR-301 记录变更单。ERR-302 保留链路抓包。\",\"citations\":[1,2]}")));
+
+        var result = events("ERR-301 与 ERR-302 分别需要什么记录？", documents, Mode.ANSWER);
+
+        assertThat(result.get(1).data().toString()).contains("ERR-301 记录变更单", "ERR-302 保留链路抓包");
+        assertThat(result.getLast().data().toString()).contains("outcome=answered", "cited=[1, 2]");
     }
 
     @Test

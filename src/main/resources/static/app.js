@@ -106,7 +106,7 @@ function updateComposer() {
     const searching = mode !== 'answer';
     const hints = {
         answer: '输入你想核对的问题…',
-        search: '输入想在原文中查找的内容…',
+        search: '输入原文线索或故障编号…',
         exact: '输入原文词句或编号，例如 P1…'
     };
     ui.question.disabled = !ready;
@@ -692,8 +692,9 @@ function exportTurn(turn) {
         .map(source => `[${source.number}] ${source.title}（${passageLocation(source)}）\n${source.excerpt}`);
     const heading = turn.pager && !turn.pager.nav.hidden ? `命中原文（第 ${turn.pager.index + 1} 页）` : '命中原文';
     const history = turn.previousQuestions.length ? ['前文问题', ...turn.previousQuestions, ''] : [];
+    const answerHeading = turn.status.dataset.outcome === 'excerpt' ? '原文摘录' : '回答';
     const text = (searching ? ['检索词', turn.question, '', heading, ...references]
-        : [...history, '问题', turn.question, '', '回答', turn.text, '', '引用', ...references]).join('\n');
+        : [...history, '问题', turn.question, '', answerHeading, turn.text, '', '引用', ...references]).join('\n');
     const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
     const link = create('a');
     link.href = url;
@@ -776,7 +777,9 @@ function finishTurn(turn, outcome, label) {
     announce(label);
 }
 
-function turnLabel(turn, outcome) {
+function turnLabel(turn, outcome, fallback) {
+    if (fallback === 'modelBusy') return '模型繁忙 · 原文摘录';
+    if (fallback === 'generationUnavailable') return '生成暂不可用 · 原文摘录';
     return {
         answered: '回答完成', excerpt: '原文摘录', insufficient: turn.mode === 'answer' ? '资料不足' : '未找到原文',
         unverified: '引用校验未通过', matched: `命中 ${turn.sources.length} 段`
@@ -811,7 +814,7 @@ function handleEvent(turn, event, data) {
             }
             turn.cited = data.cited;
             if (turn.pager) turn.pager.nextCursor = data.nextCursor ?? null;
-            finishTurn(turn, data.outcome, turnLabel(turn, data.outcome));
+            finishTurn(turn, data.outcome, turnLabel(turn, data.outcome, data.fallback));
             break;
         case 'failure':
             if (turn.pager && data.status === 409) turn.pager.invalid = true;
