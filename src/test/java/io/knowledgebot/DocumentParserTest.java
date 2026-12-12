@@ -35,12 +35,23 @@ class DocumentParserTest {
     }
 
     @Test
+    void markdownDoesNotTreatCodeCommentsAsSections() {
+        String fixture = "## 命令\n~~~sh\n# Keep this comment\n~~~\n## 检查\n查看日志。";
+        var passages = parser.parse("运维.md", fixture.getBytes(StandardCharsets.UTF_8));
+        assertThat(passages).extracting(DocumentParser.Passage::section).containsExactly("命令", "检查");
+        assertThat(passages.getFirst().text()).contains("# Keep this comment");
+    }
+
+    @Test
     void pdfReferencesOriginalPages() throws Exception {
         var output = new ByteArrayOutputStream();
         try (var pdf = new PDDocument()) {
-            for (String text : new String[]{"Release window", "Rollback plan"}) {
+            for (String text : new String[]{"Release window", "", "Rollback plan"}) {
                 var page = new PDPage();
                 pdf.addPage(page);
+                if (text.isEmpty()) {
+                    continue;
+                }
                 try (var content = new PDPageContentStream(pdf, page)) {
                     content.beginText();
                     content.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 12);
@@ -52,7 +63,7 @@ class DocumentParserTest {
             pdf.save(output);
         }
         var passages = parser.parse("runbook.pdf", output.toByteArray());
-        assertThat(passages).extracting(DocumentParser.Passage::page).containsExactly(1, 2);
+        assertThat(passages).extracting(DocumentParser.Passage::page).containsExactly(1, 3);
         assertThat(passages.getLast().text()).isEqualTo("Rollback plan");
     }
 

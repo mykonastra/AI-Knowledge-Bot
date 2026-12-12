@@ -20,6 +20,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -27,7 +29,7 @@ class AnswersTest {
     private final ChromaStore store = mock(ChromaStore.class);
     private final EmbeddingModel embeddings = mock(EmbeddingModel.class);
     private final ChatModel chat = mock(ChatModel.class);
-    private final Answers answers = new Answers(store, embeddings, chat, new InferenceGate(), new ObjectMapper(),
+    private final Answers answers = new Answers(store, new QueryEmbeddings(embeddings), chat, new InferenceGate(), new ObjectMapper(),
             new KnowledgeSettings(URI.create("http://localhost:8000"), true, 0.51,
                     URI.create("http://localhost:8080"), new KnowledgeSettings.OAuth(false, null, null, null)));
 
@@ -92,6 +94,26 @@ class AnswersTest {
         var events = events();
         assertThat(events.get(events.size() - 2).data().toString()).contains("每 30 分钟同步一次进展。[1]");
         assertThat(events.getLast().data().toString()).contains("outcome=excerpt");
+    }
+
+    @Test
+    void anInventedTimeFallsBackToTheOriginalExcerpt() {
+        retrievedMatch(0.25, "工作日 17:30 进行交接。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"工作日 19:30 进行交接。\",\"citations\":[1]}")));
+        var events = events();
+        assertThat(events.get(events.size() - 2).data().toString()).contains("17:30").doesNotContain("19:30");
+        assertThat(events.getLast().data().toString()).contains("outcome=excerpt");
+    }
+
+    @Test
+    void queryVectorsAreReusedOnlyWithinTheSameWorkspace() {
+        when(embeddings.embed(anyString())).thenReturn(new float[]{1f}, new float[]{2f});
+        var queryEmbeddings = new QueryEmbeddings(embeddings);
+        assertThat(queryEmbeddings.embed("github-101", "几点交班？")).containsExactly(1f);
+        assertThat(queryEmbeddings.embed("github-101", "几点交班？")).containsExactly(1f);
+        assertThat(queryEmbeddings.embed("github-202", "几点交班？")).containsExactly(2f);
+        verify(embeddings, times(2)).embed(anyString());
     }
 
     private void retrievedMatch(double distance) {

@@ -63,7 +63,8 @@ class SecurityConfiguration {
                         .dispatcherTypeMatchers(DispatcherType.ASYNC, DispatcherType.ERROR).permitAll()
                         .requestMatchers(HttpMethod.GET, "/", "/index.html", "/app.css", "/app.js", "/healthz", "/api/session").permitAll()
                         .requestMatchers("/oauth2/authorization/github", "/login/oauth2/code/github").permitAll()
-                        .requestMatchers(HttpMethod.GET, "/api/workspaces/demo/documents").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/workspaces/demo/documents",
+                                "/api/workspaces/demo/documents/{id}/content").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/workspaces/demo/ask").permitAll()
                         .requestMatchers("/api/workspaces/private/**").authenticated()
                         .anyRequest().denyAll())

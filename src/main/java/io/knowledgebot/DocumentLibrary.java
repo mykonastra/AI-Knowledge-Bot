@@ -3,6 +3,7 @@ package io.knowledgebot;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 
@@ -50,6 +51,11 @@ final class DocumentLibrary implements ApplicationRunner {
                 .sorted(Comparator.comparing(ChromaStore.IndexedDocument::title)).toList();
     }
 
+    ChromaStore.DocumentContent content(String workspace, String docId) {
+        return store.content(workspace, docId)
+                .orElseThrow(() -> new ApiProblem(HttpStatus.NOT_FOUND, "当前空间中找不到此文档。"));
+    }
+
     ChromaStore.IndexedDocument add(String workspace, String originalName, byte[] bytes) {
         String title = parser.title(originalName);
         String identity = workspace + "\n" + title + "\n" + ChromaStore.sha256(bytes);
@@ -63,11 +69,15 @@ final class DocumentLibrary implements ApplicationRunner {
                 throw new ApiProblem(HttpStatus.CONFLICT, "此空间最多收录 30 份文档，请先删除不再使用的文档。");
             }
             var passages = parser.parse(title, bytes);
-            var vectors = new java.util.ArrayList<float[]>(passages.size());
+            var vectors = new ArrayList<float[]>(passages.size());
             for (int start = 0; start < passages.size(); start += EMBEDDING_BATCH_SIZE) {
                 List<String> texts = passages.subList(start, Math.min(start + EMBEDDING_BATCH_SIZE, passages.size())).stream()
                         .map(passage -> title + "\n" + passage.section() + "\n" + passage.text()).toList();
-                vectors.addAll(embeddings.embed(texts));
+                var batch = embeddings.embed(texts);
+                if (batch.size() != texts.size() || batch.stream().anyMatch(vector -> vector == null || vector.length == 0)) {
+                    throw new IllegalStateException("Embedding model returned an incomplete batch");
+                }
+                vectors.addAll(batch);
             }
             var document = new ChromaStore.IndexedDocument(docId, title, passages.size(), bytes.length, Instant.now().toString());
             // Compute every embedding before the single upsert, so indexing failures leave no partial document.

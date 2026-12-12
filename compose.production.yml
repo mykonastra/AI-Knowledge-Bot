@@ -1,13 +1,21 @@
 services:
+  ollama:
+    environment:
+      OLLAMA_MAX_LOADED_MODELS: ${KB_MODEL_SLOTS:-1}
+      OLLAMA_KEEP_ALIVE: ${KB_MODEL_KEEP_ALIVE:-1m}
+
   app:
     ports: !reset []
     environment:
       KB_PUBLIC_ORIGIN: https://${KB_DOMAIN:?Set KB_DOMAIN in .env}
       KB_SECURE_COOKIE: "true"
       KB_DEMO_ENABLED: ${KB_DEMO_ENABLED:-false}
+      KB_MODEL_THREADS: ${KB_MODEL_THREADS:-2}
+      KB_MODEL_KEEP_ALIVE: ${KB_MODEL_KEEP_ALIVE:-1m}
 
   caddy:
     image: caddy:2.11.2-alpine
+    networks: [edge]
     depends_on:
       app:
         condition: service_healthy

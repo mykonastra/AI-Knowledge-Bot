@@ -11,6 +11,7 @@ import java.util.Locale;
 import java.util.regex.Pattern;
 
 import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.text.PDFTextStripper;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
@@ -18,10 +19,11 @@ import org.springframework.stereotype.Component;
 @Component
 final class DocumentParser {
     private static final int MAX_TEXT_LENGTH = 72_000;
-    private static final int MAX_CHUNKS = 180;
+    static final int MAX_CHUNKS = 180;
     private static final int CHUNK_SIZE = 550;
     private static final int OVERLAP = 70;
-    private static final Pattern HEADING = Pattern.compile("^#{1,6}\\s+(\\S.*)$");
+    private static final Pattern HEADING = Pattern.compile("^ {0,3}#{1,6}\\s+(\\S.*)$");
+    private static final Pattern FENCE = Pattern.compile("^ {0,3}([\\x60]{3,}|~{3,})(.*)$");
 
     record Passage(String text, String section, int page, int part) {}
 
@@ -65,9 +67,21 @@ final class DocumentParser {
         }
         String section = "";
         StringBuilder content = new StringBuilder();
+        String openingFence = "";
         for (String line : text.split("\n", -1)) {
+            var fence = FENCE.matcher(line);
+            if (fence.matches()) {
+                String marker = fence.group(1);
+                if (openingFence.isEmpty()) {
+                    openingFence = marker;
+                } else if (marker.startsWith(openingFence) && fence.group(2).isBlank()) {
+                    openingFence = "";
+                }
+                content.append(line).append('\n');
+                continue;
+            }
             var heading = HEADING.matcher(line);
-            if (heading.matches()) {
+            if (openingFence.isEmpty() && heading.matches()) {
                 addPassages(passages, content.toString(), section, 0);
                 content.setLength(0);
                 String label = heading.group(1).strip();
@@ -85,17 +99,15 @@ final class DocumentParser {
             if (!pdf.getCurrentAccessPermission().canExtractContent() || pdf.getNumberOfPages() > 80) {
                 throw invalid("PDF 必须允许文本提取，且不超过 80 页。");
             }
-            var stripper = new PDFTextStripper();
+            var pageText = new BoundedTextWriter(MAX_TEXT_LENGTH);
+            var stripper = new PDFTextStripper() {
+                @Override
+                protected void endPage(PDPage page) {
+                    addPassages(passages, clean(pageText.takePage()), "", getCurrentPageNo());
+                }
+            };
             stripper.setSortByPosition(true);
-            int remaining = MAX_TEXT_LENGTH;
-            for (int page = 1; page <= pdf.getNumberOfPages(); page++) {
-                stripper.setStartPage(page);
-                stripper.setEndPage(page);
-                var output = new BoundedTextWriter(remaining);
-                stripper.writeText(pdf, output);
-                remaining -= output.text.length();
-                addPassages(passages, clean(output.text.toString()), "", page);
-            }
+            stripper.writeText(pdf, pageText);
         } catch (IOException exception) {
             throw invalid("无法读取 PDF，或可提取文本超过 72,000 个字符。请检查文件并尝试拆分。");
         }
@@ -140,6 +152,7 @@ final class DocumentParser {
     private static final class BoundedTextWriter extends Writer {
         private final StringBuilder text = new StringBuilder();
         private final int limit;
+        private int written;
 
         private BoundedTextWriter(int limit) {
             this.limit = limit;
@@ -147,10 +160,17 @@ final class DocumentParser {
 
         @Override
         public void write(char[] characters, int offset, int length) throws IOException {
-            if (text.length() + length > limit) {
+            if (written + length > limit) {
                 throw new IOException("Extracted text limit exceeded");
             }
+            written += length;
             text.append(characters, offset, length);
+        }
+
+        String takePage() {
+            String page = text.toString();
+            text.setLength(0);
+            return page;
         }
 
         @Override

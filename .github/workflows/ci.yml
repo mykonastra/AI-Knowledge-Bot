@@ -20,4 +20,11 @@ jobs:
           java-version: '21'
           cache: maven
       - run: mvn -B -ntp verify
-      - run: node --check src/main/resources/static/app.js
+      - run: |
+          node --check src/main/resources/static/app.js
+          node --check check/smoke.mjs
+          node --check check/benchmark.mjs
+          bash -n deploy/backup.sh
+      - run: |
+          docker compose config --quiet
+          KB_DOMAIN=knowledge.example.com docker compose -f compose.yml -f compose.production.yml config --quiet

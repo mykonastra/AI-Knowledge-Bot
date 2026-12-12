@@ -87,6 +87,12 @@ final class KnowledgeController {
         return library.list(access.workspace(scope, authentication));
     }
 
+    @GetMapping(DOCUMENT_PATH + "/{id}/content")
+    ChromaStore.DocumentContent content(@PathVariable String scope, @PathVariable @Pattern(regexp = DOCUMENT_ID) String id,
+                                        Authentication authentication) {
+        return library.content(access.workspace(scope, authentication), id);
+    }
+
     @PostMapping(path = PRIVATE_DOCUMENT_PATH, consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     ChromaStore.IndexedDocument upload(@RequestParam("file") MultipartFile file, Authentication authentication) throws IOException {
         String workspace = access.workspace("private", authentication);
@@ -121,12 +127,19 @@ final class KnowledgeController {
                 if (tags != null) {
                     tags.path("models").forEach(model -> availableModels.add(model.path("name").asText()));
                 }
-                ready = availableModels.contains(chatModel) && availableModels.contains(embeddingModel) && chroma.healthy();
+                ready = modelAvailable(availableModels, chatModel) && modelAvailable(availableModels, embeddingModel)
+                        && chroma.healthy();
             } catch (RuntimeException exception) {
                 // A dependency is unreachable. Health reports only readiness, with no internal endpoint details.
             }
         }
         return ResponseEntity.status(ready ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE)
                 .body(Map.of("status", ready ? "up" : "unavailable"));
+    }
+
+    private boolean modelAvailable(HashSet<String> availableModels, String configured) {
+        String name = configured.substring(configured.lastIndexOf('/') + 1);
+        return availableModels.contains(configured)
+                || (!name.contains(":") && !name.contains("@") && availableModels.contains(configured + ":latest"));
     }
 }

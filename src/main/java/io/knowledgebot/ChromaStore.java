@@ -6,15 +6,18 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 
 @Component
@@ -33,19 +36,43 @@ final class ChromaStore {
     }
 
     record IndexedDocument(String id, String title, int chunks, long bytes, String indexedAt) {}
+    record DocumentContent(IndexedDocument document, List<DocumentParser.Passage> passages) {}
     record Match(String documentId, String title, String section, int page, int part, String text, double distance) {}
 
     List<IndexedDocument> documents(String workspace, String docId, int limit) {
         Map<String, Object> filter = Map.of("$and", List.of(scope(workspace, docId), Map.of("part", 1)));
-        JsonNode rows = post(collection() + "/get", Map.of("where", filter, "limit", limit, "include", List.of("metadatas")));
+        JsonNode rows = postToCollection("/get", Map.of("where", filter, "limit", limit, "include", List.of("metadatas")));
         List<IndexedDocument> documents = new ArrayList<>();
         for (JsonNode metadata : rows.path("metadatas")) {
             if (belongsTo(metadata, workspace, docId)) {
-                documents.add(new IndexedDocument(metadata.path("document_id").asText(), metadata.path("title").asText(),
-                        metadata.path("parts").asInt(), metadata.path("bytes").asLong(), metadata.path("indexed_at").asText()));
+                documents.add(indexedDocument(metadata));
             }
         }
         return documents;
+    }
+
+    Optional<DocumentContent> content(String workspace, String docId) {
+        JsonNode rows = postToCollection("/get", Map.of("where", scope(workspace, docId),
+                "limit", DocumentParser.MAX_CHUNKS, "include", List.of("documents", "metadatas")));
+        JsonNode metadata = rows.path("metadatas");
+        JsonNode texts = rows.path("documents");
+        IndexedDocument document = null;
+        List<DocumentParser.Passage> passages = new ArrayList<>();
+        for (int index = 0; index < metadata.size(); index++) {
+            JsonNode row = metadata.path(index);
+            if (belongsTo(row, workspace, docId)) {
+                if (document == null) {
+                    document = indexedDocument(row);
+                }
+                passages.add(new DocumentParser.Passage(texts.path(index).asText(),
+                        row.path("section").asText(), row.path("page").asInt(), row.path("part").asInt()));
+            }
+        }
+        if (document == null) {
+            return Optional.empty();
+        }
+        passages.sort(Comparator.comparingInt(DocumentParser.Passage::part));
+        return Optional.of(new DocumentContent(document, List.copyOf(passages)));
     }
 
     void upsert(String workspace, IndexedDocument document, List<DocumentParser.Passage> passages, List<float[]> embeddings) {
@@ -59,11 +86,11 @@ final class ChromaStore {
                     "part", passage.part(), "parts", document.chunks(), "bytes", document.bytes(),
                     "section", passage.section(), "page", passage.page(), "indexed_at", document.indexedAt()));
         }
-        post(collection() + "/upsert", Map.of("ids", ids, "documents", texts, "metadatas", metadata, "embeddings", embeddings));
+        postToCollection("/upsert", Map.of("ids", ids, "documents", texts, "metadatas", metadata, "embeddings", embeddings));
     }
 
     List<Match> query(String workspace, String docId, float[] embedding, int topK) {
-        JsonNode response = post(collection() + "/query", Map.of("where", scope(workspace, docId),
+        JsonNode response = postToCollection("/query", Map.of("where", scope(workspace, docId),
                 "n_results", topK, "query_embeddings", List.of(embedding), "include", List.of("metadatas", "documents", "distances")));
         JsonNode metadata = response.path("metadatas").path(0);
         JsonNode texts = response.path("documents").path(0);
@@ -82,7 +109,7 @@ final class ChromaStore {
     }
 
     void delete(String workspace, String docId) {
-        post(collection() + "/delete", Map.of("where", scope(workspace, docId)));
+        postToCollection("/delete", Map.of("where", scope(workspace, docId)));
     }
 
     boolean healthy() {
@@ -102,19 +129,38 @@ final class ChromaStore {
                 && (docId == null || docId.equals(metadata.path("document_id").asText()));
     }
 
-    private String collection() {
-        if (collectionId == null) {
-            initializeCollection();
-        }
-        return COLLECTIONS + "/" + collectionId;
+    private IndexedDocument indexedDocument(JsonNode metadata) {
+        return new IndexedDocument(metadata.path("document_id").asText(), metadata.path("title").asText(),
+                metadata.path("parts").asInt(), metadata.path("bytes").asLong(), metadata.path("indexed_at").asText());
     }
 
-    private synchronized void initializeCollection() {
+    private JsonNode postToCollection(String path, Object body) {
+        String id = collectionId;
+        if (id == null) {
+            id = initializeCollection();
+        }
+        try {
+            return post(COLLECTIONS + "/" + id + path, body);
+        } catch (HttpClientErrorException.NotFound exception) {
+            // A restored volume can have a different collection UUID for the same collection name.
+            return post(COLLECTIONS + "/" + refreshCollection(id) + path, body);
+        }
+    }
+
+    private synchronized String refreshCollection(String staleId) {
+        if (staleId.equals(collectionId)) {
+            collectionId = null;
+        }
+        return initializeCollection();
+    }
+
+    private synchronized String initializeCollection() {
         if (collectionId == null) {
             JsonNode response = post(COLLECTIONS, Map.of("name", collectionName, "get_or_create", true,
                     "configuration", Map.of("hnsw", Map.of("space", "cosine"))));
             collectionId = java.util.UUID.fromString(response.path("id").asText()).toString();
         }
+        return collectionId;
     }
 
     private JsonNode post(String uri, Object body) {

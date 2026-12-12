@@ -3,11 +3,14 @@ const ui = {
     question: byId('question'), form: byId('ask-form'), send: byId('ask'), stop: byId('stop'),
     thread: byId('thread'), turns: byId('turns'), sources: byId('sources'), welcome: byId('welcome'),
     list: byId('document-list'), file: byId('file'), count: byId('document-count'),
-    upload: byId('upload'), libraryStatus: byId('library-status'), reachability: byId('reachability')
+    upload: byId('upload'), libraryStatus: byId('library-status'), reachability: byId('reachability'),
+    filter: byId('document-filter'), uploadErrors: byId('upload-errors'),
+    references: byId('reference-panel'), reader: byId('document-reader'),
+    readerTitle: byId('reader-title'), readerStatus: byId('reader-status'), readerParts: byId('reader-parts')
 };
 const state = {
     session: null, scope: null, documentId: null, documents: [], turns: [], active: null,
-    sourceTurn: null, loading: false, writing: false, listVersion: 0
+    sourceTurn: null, reader: null, loading: false, writing: false, listVersion: 0
 };
 
 function create(tag, className, text) {
@@ -52,7 +55,9 @@ async function requests(path, options = {}) {
     const body = await response.json().catch(() => ({}));
     const generic = response.status === 401 || response.status === 403
         ? '登录或操作授权已失效，请刷新页面后重试。' : '操作未完成，请稍后重试。';
-    throw new Error(body.message || generic);
+    const error = new Error(body.message || generic);
+    error.status = response.status;
+    throw error;
 }
 
 function endpoint(path) {
@@ -110,12 +115,20 @@ function renderLibrary() {
     hint.textContent = state.loading ? '正在读取文档列表。'
         : !visibleScope() ? '登录后可访问私有文档。'
         : state.scope === 'demo' ? '示例资料为虚构的团队手册。'
-        : '支持 Markdown、TXT 和 PDF，单份不超过 6 MB。';
-    ui.list.replaceChildren();
-    if (state.documents.length) ui.list.append(documentRow(null, '检索全部文档'));
-    for (const doc of state.documents) ui.list.append(documentRow(doc, doc.title));
+        : '可批量上传 Markdown、TXT 和 PDF，单份最多 6 MB。';
+    ui.filter.hidden = state.documents.length < 2;
+    renderDocuments();
     updateWelcome();
     updateComposer();
+}
+
+function renderDocuments() {
+    const query = ui.filter.hidden ? '' : ui.filter.value.trim().toLocaleLowerCase();
+    const filtered = state.documents.filter(doc => doc.title.toLocaleLowerCase().includes(query));
+    ui.list.replaceChildren();
+    if (state.documents.length) ui.list.append(documentRow(null, '检索全部文档'));
+    for (const doc of filtered) ui.list.append(documentRow(doc, doc.title));
+    byId('document-empty').hidden = !query || filtered.length > 0;
 }
 
 function documentRow(doc, label) {
@@ -135,6 +148,14 @@ function documentRow(doc, label) {
         ui.list.querySelector('[aria-pressed="true"]')?.focus();
     });
     row.append(button);
+    if (doc) {
+        const preview = create('button', 'document-preview', '≡');
+        preview.type = 'button';
+        preview.setAttribute('aria-label', `查看文档 ${doc.title}`);
+        preview.title = '查看文档';
+        preview.addEventListener('click', () => void openReader(doc.id, doc.title, null, preview));
+        row.append(preview);
+    }
     if (doc && state.scope === 'private') {
         const remove = create('button', 'document-delete', '×');
         remove.type = 'button';
@@ -186,6 +207,8 @@ function selectWorkspace(scope) {
     state.documentId = null;
     state.documents = [];
     ui.question.value = '';
+    ui.filter.value = '';
+    ui.uploadErrors.replaceChildren();
     clearTurns();
     libraryMessage('');
     loadDocuments();
@@ -226,11 +249,15 @@ function appendTurn(question) {
     const evidenceButton = create('button', 'button outline', '查看本轮依据');
     evidenceButton.type = 'button';
     evidenceButton.hidden = true;
-    actions.append(evidenceButton);
+    const exportButton = create('button', 'button outline', '导出本轮');
+    exportButton.type = 'button';
+    exportButton.hidden = true;
+    actions.append(evidenceButton, exportButton);
     row.append(create('div', 'user-message', question), header, content, actions);
     ui.turns.append(row);
-    const turn = { row, status, content, evidenceButton, text: '', sources: [], cited: [], final: false };
+    const turn = { row, question, status, content, evidenceButton, exportButton, text: '', sources: [], cited: [], final: false };
     evidenceButton.addEventListener('click', () => setEvidence(turn, turn.cited[0] ?? 1, true));
+    exportButton.addEventListener('click', () => exportTurn(turn));
     state.turns.push(turn);
     updateWelcome();
     row.scrollIntoView({ block: 'start' });
@@ -260,6 +287,7 @@ function showAnswer(turn) {
 }
 
 function setEvidence(turn, requestedNumber, focus = false) {
+    if (!turn || focus) closeReader();
     const previous = state.sourceTurn === turn
         ? new Set([...ui.sources.querySelectorAll('details[open]')].map(detail => Number(detail.dataset.source))) : new Set();
     state.sourceTurn = turn;
@@ -284,16 +312,95 @@ function setEvidence(turn, requestedNumber, focus = false) {
         detail.open = opened === source.number || previous.has(source.number);
         const summary = create('summary');
         const description = create('span');
-        const place = source.page > 0 ? `第 ${source.page} 页` : source.section || `第 ${source.part} 段`;
+        const place = passageLocation(source);
         description.append(create('strong', 'source-title', source.title), create('span', 'source-place', place));
         summary.append(create('span', 'source-number', String(source.number)), description);
-        detail.append(summary, create('p', 'source-excerpt', source.excerpt));
+        const locate = create('button', 'button small source-location', '在文档中定位');
+        locate.type = 'button';
+        locate.addEventListener('click', () => void openReader(source.documentId, source.title, source.part, locate));
+        detail.append(summary, create('p', 'source-excerpt', source.excerpt), locate);
         ui.sources.append(detail);
         if (focus && opened === source.number) {
             summary.focus({ preventScroll: true });
             detail.scrollIntoView({ block: 'nearest' });
         }
     }
+}
+
+function passageLocation(passage) {
+    if (passage.page > 0) return `第 ${passage.page} 页，片段 ${passage.part}`;
+    return passage.section || `片段 ${passage.part}`;
+}
+
+function closeReader(restoreFocus = false) {
+    const reader = state.reader;
+    if (!reader) return;
+    reader.controller.abort();
+    state.reader = null;
+    ui.reader.hidden = true;
+    ui.readerParts.replaceChildren();
+    ui.references.hidden = false;
+    if (restoreFocus) {
+        const target = reader.origin.isConnected ? reader.origin : byId('evidence-title');
+        target.focus();
+    }
+}
+
+async function openReader(id, title, part, origin) {
+    closeReader();
+    const reader = { controller: new AbortController(), origin };
+    state.reader = reader;
+    ui.references.hidden = true;
+    ui.reader.hidden = false;
+    ui.readerTitle.textContent = title;
+    ui.readerStatus.textContent = '正在读取文档片段…';
+    ui.readerParts.replaceChildren();
+    byId('evidence').scrollTop = 0;
+    ui.readerTitle.focus({ preventScroll: true });
+    ui.reader.scrollIntoView({ block: 'nearest' });
+    try {
+        const response = await requests(endpoint(`documents/${id}/content`), { signal: reader.controller.signal });
+        const { document: loaded, passages } = await response.json();
+        if (state.reader !== reader) return;
+        ui.readerTitle.textContent = loaded.title;
+        ui.readerStatus.textContent = `共 ${passages.length} 个索引片段`;
+        let target;
+        for (const passage of passages) {
+            const card = create('details', 'source-card reader-passage');
+            const summary = create('summary');
+            summary.append(
+                create('span', 'source-number', String(passage.part)),
+                create('strong', 'source-title', passageLocation(passage))
+            );
+            if (passage.part === part) {
+                card.dataset.current = '';
+                target = summary;
+            }
+            card.open = passage.part === (part ?? passages[0].part);
+            card.append(summary, create('p', 'source-excerpt', passage.text));
+            ui.readerParts.append(card);
+        }
+        if (target) {
+            target.focus({ preventScroll: true });
+            target.scrollIntoView({ block: 'nearest' });
+        }
+    } catch (error) {
+        if (state.reader === reader) ui.readerStatus.textContent = error.message;
+    }
+}
+
+function exportTurn(turn) {
+    const references = turn.sources.filter(source => turn.cited.includes(source.number))
+        .map(source => `[${source.number}] ${source.title}（${passageLocation(source)}）\n${source.excerpt}`);
+    const text = ['问题', turn.question, '', '回答', turn.text, '', '引用', ...references].join('\n');
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+    const link = create('a');
+    link.href = url;
+    link.download = '知库问答.txt';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 async function readEvents(stream, receive) {
@@ -326,6 +433,7 @@ function finishTurn(turn, outcome, label) {
     turn.final = true;
     turn.status.dataset.outcome = outcome;
     turn.status.textContent = label;
+    turn.exportButton.hidden = !['answered', 'excerpt'].includes(outcome) || turn.cited.length === 0;
     showAnswer(turn);
     if (state.sourceTurn === turn) setEvidence(turn);
     announce(label);
@@ -401,10 +509,11 @@ async function ask(question) {
 async function writeDocument(work) {
     if (state.writing || state.scope !== 'private' || !state.session?.privateAccess) return;
     state.writing = true;
+    ui.uploadErrors.replaceChildren();
     updateComposer();
     try {
-        const message = await work();
-        libraryMessage(message);
+        const result = await work();
+        libraryMessage(result.message, result.error);
         await loadDocuments();
     } catch (error) {
         libraryMessage(error.message, true);
@@ -427,11 +536,41 @@ function confirmDelete(doc) {
             void writeDocument(async () => {
                 await requests(endpoint(`documents/${doc.id}`), { method: 'DELETE', headers: csrfHeaders() });
                 clearTurns();
-                return '文档已从知识库删除。';
+                return { message: '文档已从知识库删除。' };
             });
         }
     }, { once: true });
     dialog.showModal();
+}
+
+async function uploadFiles(files) {
+    await writeDocument(async () => {
+        let indexed = 0;
+        let skipped = 0;
+        let sessionExpired = false;
+        for (const [index, file] of files.entries()) {
+            libraryMessage(`正在处理第 ${index + 1} / ${files.length} 份文档…`);
+            try {
+                if (file.size > 6 * 1024 * 1024) throw new Error('单份文档最多 6 MB。');
+                const form = new FormData();
+                form.append('file', file);
+                await requests(endpoint('documents'), { method: 'POST', headers: csrfHeaders(), body: form });
+                indexed++;
+            } catch (error) {
+                ui.uploadErrors.append(create('li', null, `${file.name}（${error.message}）`));
+                if (error.status === 401 || error.status === 403) {
+                    sessionExpired = true;
+                    skipped = files.length - index - 1;
+                    break;
+                }
+            }
+        }
+        const failures = files.length - indexed - skipped;
+        const counts = [`已收录 ${indexed} 份`];
+        if (failures) counts.push(`失败 ${failures} 份`);
+        if (skipped) counts.push(`未处理 ${skipped} 份`);
+        return { message: counts.join('，') + (sessionExpired ? '。请重新登录后继续。' : '。'), error: failures > 0 };
+    });
 }
 
 byId('demo-tab').addEventListener('click', () => selectWorkspace('demo'));
@@ -442,6 +581,8 @@ byId('library-toggle').addEventListener('click', event => {
     event.currentTarget.closest('.library').dataset.expanded = String(expanded);
 });
 byId('reset-chat').addEventListener('click', () => { clearTurns(); ui.question.focus(); });
+byId('reader-back').addEventListener('click', () => closeReader(true));
+ui.filter.addEventListener('input', renderDocuments);
 byId('logout').addEventListener('click', async () => {
     try {
         await requests('/logout', { method: 'POST', headers: csrfHeaders() });
@@ -453,20 +594,14 @@ byId('logout').addEventListener('click', async () => {
 });
 ui.upload.addEventListener('click', () => ui.file.click());
 ui.file.addEventListener('change', () => {
-    const file = ui.file.files[0];
+    const files = [...ui.file.files];
     ui.file.value = '';
-    if (!file) return;
-    if (file.size > 6 * 1024 * 1024) {
-        libraryMessage('单份文档最多 6 MB。', true);
+    if (!files.length) return;
+    if (files.length > 30) {
+        libraryMessage('一次最多选择 30 份文档。', true);
         return;
     }
-    void writeDocument(async () => {
-        const form = new FormData();
-        form.append('file', file);
-        libraryMessage('正在解析文档并建立索引…');
-        await requests(endpoint('documents'), { method: 'POST', headers: csrfHeaders(), body: form });
-        return '文档已收录，可以提问。';
-    });
+    void uploadFiles(files);
 });
 ui.stop.addEventListener('click', () => state.active?.controller.abort());
 ui.question.addEventListener('input', updateComposer);

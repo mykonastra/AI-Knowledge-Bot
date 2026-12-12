@@ -8,6 +8,7 @@ import org.springframework.boot.availability.ApplicationAvailability;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.security.oauth2.client.registration.ClientRegistrationRepository;
@@ -65,6 +66,25 @@ class WorkspaceSecurityTest {
         mvc.perform(get("/api/workspaces/private/documents?owner=101").with(github(202)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$").isEmpty());
         mvc.perform(get("/api/workspaces/private/documents").with(github(303))).andExpect(status().isForbidden());
+    }
+
+    @Test
+    void contentsHaveTheSameWorkspaceBoundaryAsDocumentListings() throws Exception {
+        String id = "a".repeat(64);
+        var content = new ChromaStore.DocumentContent(
+                new ChromaStore.IndexedDocument(id, "内部手册.md", 1, 25, "now"),
+                List.of(new DocumentParser.Passage("仅账号可读", "交接", 0, 1)));
+        when(library.content("github-101", id)).thenReturn(content);
+        when(library.content("github-202", id)).thenThrow(new ApiProblem(HttpStatus.NOT_FOUND, "当前空间中找不到此文档。"));
+        when(library.content("demo", id)).thenThrow(new ApiProblem(HttpStatus.NOT_FOUND, "当前空间中找不到此文档。"));
+        mvc.perform(get("/api/workspaces/private/documents/{id}/content", id)).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/workspaces/private/documents/{id}/content?owner=202", id).with(github(101)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.passages[0].text").value("仅账号可读"))
+                .andExpect(header().string("Cache-Control", containsString("no-store")));
+        mvc.perform(get("/api/workspaces/private/documents/{id}/content?owner=101", id).with(github(202)))
+                .andExpect(status().isNotFound());
+        mvc.perform(get("/api/workspaces/demo/documents/{id}/content", id)).andExpect(status().isNotFound());
+        mvc.perform(get("/api/workspaces/demo/documents/{id}/content", "invalid")).andExpect(status().isBadRequest());
     }
 
     @Test

@@ -49,12 +49,13 @@ spring:
           seed: 42
           num-ctx: 4096
           num-predict: 240
-          num-thread: 4
-          keep-alive: 1m
+          num-thread: ${KB_MODEL_THREADS:4}
+          keep-alive: ${KB_MODEL_KEEP_ALIVE:5m}
       embedding:
         options:
           model: ${OLLAMA_EMBED_MODEL:qwen3-embedding:0.6b}
-          keep-alive: 1m
+          num-thread: ${KB_MODEL_THREADS:4}
+          keep-alive: ${KB_MODEL_KEEP_ALIVE:5m}
 logging:
   level:
     # Provider exceptions may carry request or response payloads with private text.

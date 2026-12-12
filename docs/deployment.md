@@ -7,6 +7,10 @@
 - 云防火墙放行 TCP `80`、`443`。SSH `22` 仅允许管理端来源地址，并用 SSH 密钥登录。Chroma `8000`、Ollama `11434` 和应用 `8080` 由 Compose 网络内部访问。
 - 在 GitHub 注册 OAuth App，将首页设为 `https://你的域名`，回调设为 `https://你的域名/login/oauth2/code/github`。复制 Client ID、Client Secret 和允许登录的数字用户 ID。 [GitHub OAuth App 注册说明](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app)
 
+HTTPS 网关、推理服务和索引服务使用独立的 Compose 网络。Chroma 所在的内部网络只有应用和索引容器，应用向 Chroma 写入预先计算好的向量。 [Docker 内部网络](https://docs.docker.com/compose/how-tos/networking/#internal-networks)
+
+当前部署使用独立 Chroma 容器。若更换成 Python 自托管服务，应单独核对该发行版的安全公告，并继续通过应用层访问索引。 [ChromaDB Python 服务安全公告](https://github.com/advisories/GHSA-f4j7-r4q5-qw2c)
+
 ## 2. 启动服务
 
 ```bash
@@ -18,6 +22,8 @@ ${EDITOR:-nano} .env
 ```
 
 在 `.env` 中填写 `KB_DOMAIN`、`KB_ALLOWED_GITHUB_IDS`、`GITHUB_OAUTH_CLIENT_ID` 和 `GITHUB_OAUTH_CLIENT_SECRET`。`KB_DEMO_ENABLED=false` 是云端默认值。需要展示随项目提供的虚构运维手册时，可设为 `true`。一个实例同时只处理一个推理或索引任务，繁忙时返回提示。
+
+云端默认保留一个 Ollama 模型，每个请求使用两个模型线程。内存充足时，可将 `KB_MODEL_SLOTS` 设为 `2`，同时保留嵌入与生成模型。`KB_MODEL_THREADS` 控制线程数，`KB_MODEL_KEEP_ALIVE` 控制空闲后卸载的时间。`ollama-models` 只拉取本机缺失的模型。 [Ollama 的模型并发与内存说明](https://docs.ollama.com/faq)
 
 ```bash
 docker compose -f compose.yml -f compose.production.yml config --quiet
@@ -31,4 +37,39 @@ Caddy 在应用就绪后启动，并为已解析的域名自动申请证书。`c
 
 从云主机之外打开 `https://你的域名/` 并获取 `https://你的域名/healthz`，确认 HTTPS 有效且健康接口返回 `{"status":"up"}`。登录后上传一份可公开用于验收的文档，提问并核对引用、测试资料不足的情况，再用退出登录的会话访问私有 API，预期返回 `401`。如启用演示，在有 Node.js 20+ 的外部机器也可运行 `node check/smoke.mjs https://你的域名` 检查流式问答。
 
-更新时拉取目标版本后重复 `up -d --build`。保留数据卷，并按需做宿主机级备份。GitHub OAuth 配置、真实私有文档和生产密钥记录保存在部署环境中。
+更新时拉取目标版本后重复 `up -d --build`。持久化数据卷会随更新保留。
+
+## 4. 备份并验证恢复
+
+在低流量时段从项目目录运行。脚本会短暂停止应用和 Chroma，校验归档后启动先前运行的服务。归档包含文档索引和抽取文本，生成后请以私有文件保管。OAuth 配置及其他密钥需要单独保存。
+
+```bash
+mkdir -p backups
+bash deploy/backup.sh "backups/knowledge-bot-$(date +%F).tar.gz" --production
+```
+
+先将归档恢复到一个新卷，保留当前数据卷。以下命令适用于本项目刚生成的归档。
+
+```bash
+archive="$(realpath backups/knowledge-bot-2026-12-12.tar.gz)"
+export KB_RESTORE_VOLUME="$(docker volume create)"
+docker run --rm --network none --entrypoint tar \
+  -v "$KB_RESTORE_VOLUME:/restore" -v "$archive:/archive.tar.gz:ro" \
+  chromadb/chroma:1.5.9 -C /restore -xzf /archive.tar.gz
+```
+
+保存下列 Compose 覆盖文件为 `compose.restore.yml`。在验证实例读取恢复卷后，再将覆盖文件加入目标实例的启动命令。保留此覆盖文件和变量以供后续更新。
+
+```yaml
+volumes:
+  chroma-data:
+    external: true
+    name: ${KB_RESTORE_VOLUME:?Set the restored Docker volume name}
+```
+
+```bash
+docker compose -f compose.yml -f compose.production.yml -f compose.restore.yml config --quiet
+docker compose -f compose.yml -f compose.production.yml -f compose.restore.yml up -d --build
+```
+
+核对现有登录账号的文档数量、文档片段和引用。保留原卷，回退时用原 Compose 文件组启动服务。 [Docker 卷备份和恢复](https://docs.docker.com/engine/storage/volumes/#back-up-restore-or-migrate-data-volumes)

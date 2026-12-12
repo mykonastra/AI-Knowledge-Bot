@@ -23,6 +23,14 @@ const documents = await list.json();
 assert.equal(documents.length, 4);
 const release = documents.find(doc => doc.title === '版本发布规范.md');
 assert.ok(release);
+const reader = await request(`/api/workspaces/demo/documents/${release.id}/content`);
+assert.equal(reader.status, 200);
+assert.match(reader.headers.get('cache-control'), /no-store/);
+const { document, passages } = await reader.json();
+assert.equal(document.id, release.id);
+assert.deepEqual(passages.map(passage => passage.part), Array.from({ length: release.chunks }, (_, index) => index + 1));
+assert.ok(passages.some(passage => passage.section === '常规发布窗口' && passage.text.includes('14:00')));
+assert.equal((await request(`/api/workspaces/private/documents/${release.id}/content`)).status, 401);
 
 function ask(question, documentId, includeCsrf = true) {
     const headers = { Cookie: cookie, 'Content-Type': 'application/json', Accept: 'text/event-stream' };
@@ -34,11 +42,11 @@ async function events(response) {
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type'), /^text\/event-stream/);
     assert.equal(response.headers.get('x-accel-buffering'), 'no');
-    const result = (await response.text()).trimEnd().split(/\r?\n\r?\n/).map(frame => {
+    const result = (await response.text()).trimEnd().split(/\r?\n\r?\n/).flatMap(frame => {
         const lines = frame.split(/\r?\n/);
         const name = lines.find(line => line.startsWith('event:'))?.slice(6).trim();
         const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
-        return { name, data: JSON.parse(data) };
+        return name && data ? [{ name, data: JSON.parse(data) }] : [];
     });
     assert.equal(result[0].name, 'status');
     assert.equal(result.at(-1).name, 'done', JSON.stringify(result.at(-1)));
@@ -74,4 +82,4 @@ console.log('指定文档检索与发布窗口回答通过');
 const unrelated = await events(await ask('土星环的主要化学成分是什么？', null));
 assert.equal(unrelated.at(-1).data.outcome, 'insufficient');
 assert.equal(unrelated.filter(event => event.name === 'token').length, 0, '缺少证据时不应调生成模型。');
-console.log('无证据拒答、CSRF 和匿名私有访问检查通过');
+console.log('无证据拒答、文档阅读、CSRF 和匿名私有访问检查通过');

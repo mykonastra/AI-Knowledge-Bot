@@ -39,10 +39,14 @@
                 <span class="document-count" id="document-count"></span>
                 <button class="button upload-button" id="upload" type="button" hidden>＋ 上传</button>
             </div>
-            <input id="file" type="file" accept=".md,.txt,.pdf,text/plain,text/markdown,application/pdf" hidden>
+            <input id="file" type="file" accept=".md,.txt,.pdf,text/plain,text/markdown,application/pdf" multiple hidden>
             <p class="library-hint" id="library-hint">正在加载文档列表。</p>
+            <input class="document-filter" id="document-filter" type="search" aria-label="按文件名筛选文档"
+                   placeholder="按文件名筛选" maxlength="140" hidden>
             <ul class="document-list" id="document-list" aria-label="选择检索范围"></ul>
+            <p class="library-hint" id="document-empty" role="status" hidden>没有文件名匹配。</p>
             <p class="library-status" id="library-status" role="status"></p>
+            <ul class="upload-errors" id="upload-errors" aria-label="上传失败的文件"></ul>
         </div>
     </aside>
 
@@ -94,11 +98,19 @@
         </div>
     </main>
 
-    <aside class="evidence" id="evidence" aria-labelledby="evidence-title">
-        <div class="evidence-heading"><span class="evidence-icon" aria-hidden="true"><i></i><i></i><i></i></span><h2 id="evidence-title">参考依据</h2><span class="result-count" id="result-count" hidden></span></div>
-        <p class="evidence-tip" id="evidence-tip">提问后可以在这里查看检索到的片段，并核对回答中的引用。</p>
-        <div class="evidence-placeholder" id="evidence-placeholder" aria-hidden="true"><i></i><i></i><i></i></div>
-        <div class="sources" id="sources"></div>
+    <aside class="evidence" id="evidence" aria-label="文档与参考依据">
+        <div id="reference-panel">
+            <div class="evidence-heading"><span class="evidence-icon" aria-hidden="true"><i></i><i></i><i></i></span><h2 id="evidence-title" tabindex="-1">参考依据</h2><span class="result-count" id="result-count" hidden></span></div>
+            <p class="evidence-tip" id="evidence-tip">提问后可以在这里查看检索到的片段，并核对回答中的引用。</p>
+            <div class="evidence-placeholder" id="evidence-placeholder" aria-hidden="true"><i></i><i></i><i></i></div>
+            <div class="sources" id="sources"></div>
+        </div>
+        <section id="document-reader" aria-labelledby="reader-title" hidden>
+            <button class="button small reader-back" id="reader-back" type="button">← 返回参考依据</button>
+            <h2 class="reader-title" id="reader-title" tabindex="-1">文档片段</h2>
+            <p class="evidence-tip" id="reader-status" role="status"></p>
+            <div class="sources" id="reader-parts"></div>
+        </section>
     </aside>
 </div>
 
