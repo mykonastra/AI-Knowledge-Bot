@@ -11,7 +11,7 @@ import reactor.core.publisher.Flux;
 @Component
 final class InferenceGate {
     // One local Ollama job at a time keeps a small CPU-only server responsive.
-    private static final String MODEL_BUSY = "本地模型或索引正在处理请求，请稍后重试。";
+    private static final String MODEL_BUSY = "本地模型正在处理请求，请稍后重试。";
     private final Semaphore modelSlot = new Semaphore(1);
     private final Semaphore lookupSlots = new Semaphore(8);
 

@@ -6,6 +6,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.Semaphore;
 
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.boot.ApplicationArguments;
@@ -25,6 +26,8 @@ final class DocumentLibrary implements ApplicationRunner {
     private final EmbeddingModel embeddings;
     private final InferenceGate inference;
     private final KnowledgeSettings settings;
+    // Keep quota checks and Chroma mutations serialized independently of model work.
+    private final Semaphore writes = new Semaphore(1);
 
     DocumentLibrary(DocumentParser parser, ChromaStore store, EmbeddingModel embeddings, InferenceGate inference,
                     KnowledgeSettings settings) {
@@ -68,14 +71,14 @@ final class DocumentLibrary implements ApplicationRunner {
         String title = parser.title(originalName);
         String identity = workspace + "\n" + title + "\n" + ChromaStore.sha256(bytes);
         String docId = ChromaStore.sha256(identity.getBytes(StandardCharsets.UTF_8));
+        if (!writes.tryAcquire()) {
+            // An acknowledged or retried upload can reuse an already committed document.
+            return store.documents(workspace, docId, 1).stream().findFirst().orElseThrow(DocumentLibrary::indexBusy);
+        }
         try {
-            return inference.run(() -> index(workspace, title, bytes, docId));
-        } catch (ApiProblem exception) {
-            if (exception.status() != HttpStatus.TOO_MANY_REQUESTS) {
-                throw exception;
-            }
-            // A retry after a lost acknowledgement can reuse a committed index without starting another model job.
-            return store.documents(workspace, docId, 1).stream().findFirst().orElseThrow(() -> exception);
+            return index(workspace, title, bytes, docId);
+        } finally {
+            writes.release();
         }
     }
 
@@ -88,6 +91,14 @@ final class DocumentLibrary implements ApplicationRunner {
             throw new ApiProblem(HttpStatus.CONFLICT, "此空间最多收录 30 份文档，请先删除不再使用的文档。");
         }
         var passages = parser.parse(title, bytes);
+        var vectors = inference.run(() -> embed(title, passages));
+        var document = new ChromaStore.IndexedDocument(docId, title, passages.size(), bytes.length, Instant.now().toString());
+        // Compute every embedding before the single upsert, so indexing failures leave no partial document.
+        store.upsert(workspace, document, passages, vectors);
+        return document;
+    }
+
+    private List<float[]> embed(String title, List<DocumentParser.Passage> passages) {
         var vectors = new ArrayList<float[]>(passages.size());
         for (int start = 0; start < passages.size(); start += EMBEDDING_BATCH_SIZE) {
             List<String> texts = passages.subList(start, Math.min(start + EMBEDDING_BATCH_SIZE, passages.size())).stream()
@@ -98,19 +109,24 @@ final class DocumentLibrary implements ApplicationRunner {
             }
             vectors.addAll(batch);
         }
-        var document = new ChromaStore.IndexedDocument(docId, title, passages.size(), bytes.length, Instant.now().toString());
-        // Compute every embedding before the single upsert, so indexing failures leave no partial document.
-        store.upsert(workspace, document, passages, vectors);
-        return document;
+        return vectors;
     }
 
     void remove(String workspace, String docId) {
-        inference.run(() -> {
+        if (!writes.tryAcquire()) {
+            throw indexBusy();
+        }
+        try {
             if (store.documents(workspace, docId, 1).isEmpty()) {
                 throw new ApiProblem(HttpStatus.NOT_FOUND, "当前空间中找不到此文档。");
             }
             store.delete(workspace, docId);
-            return null;
-        });
+        } finally {
+            writes.release();
+        }
+    }
+
+    private static ApiProblem indexBusy() {
+        return new ApiProblem(HttpStatus.TOO_MANY_REQUESTS, "文档索引正在更新，请稍后重试。");
     }
 }

@@ -11,7 +11,9 @@ const ui = {
     uploadActions: byId('upload-actions'), resumeUploads: byId('resume-uploads'), pauseUploads: byId('pause-uploads'),
     references: byId('reference-panel'), reader: byId('document-reader'),
     readerTitle: byId('reader-title'), readerStatus: byId('reader-status'), readerParts: byId('reader-parts'),
-    readerNav: byId('reader-nav'), readerPrevious: byId('reader-previous'), readerNext: byId('reader-next')
+    readerNav: byId('reader-nav'), readerPrevious: byId('reader-previous'), readerNext: byId('reader-next'),
+    readerJump: byId('reader-jump'), readerJumpPart: byId('reader-jump-part'),
+    readerJumpButton: byId('reader-jump-button'), readerRetry: byId('reader-retry')
 };
 const state = {
     session: null, scope: null, documentIds: new Set(), documents: [], turns: [], active: null,
@@ -476,7 +478,7 @@ function showAnswer(turn) {
             const item = create('li', 'lookup-result');
             const link = create('button', 'lookup-location', source.title);
             link.type = 'button';
-            link.addEventListener('click', () => void openReader(source.documentId, source.title, source.part, link));
+            link.addEventListener('click', () => void openReader(source.documentId, source.title, source.part, link, source));
             item.append(link, create('span', 'source-place', passageLocation(source)), sourceExcerpt(source));
             matches.append(item);
         }
@@ -537,7 +539,7 @@ function setEvidence(turn, requestedNumber, focus = false) {
         summary.append(create('span', 'source-number', String(source.number)), description);
         const locate = create('button', 'button small source-location', '在文档中定位');
         locate.type = 'button';
-        locate.addEventListener('click', () => void openReader(source.documentId, source.title, source.part, locate));
+        locate.addEventListener('click', () => void openReader(source.documentId, source.title, source.part, locate, source));
         detail.append(summary, sourceExcerpt(source), locate);
         ui.sources.append(detail);
         if (focus && opened === source.number) {
@@ -579,66 +581,107 @@ function closeReader(restoreFocus = false) {
     }
 }
 
-function openReader(id, title, part, origin) {
+function openReader(id, title, part, origin, source = null) {
     closeReader();
-    const reader = { id, origin, controller: null, previous: null, next: null };
+    const reader = {
+        id, origin, highlight: source?.match ? source : null, controller: null,
+        previous: null, next: null, chunks: 0, summary: '', retry: null
+    };
     state.reader = reader;
     ui.references.hidden = true;
     ui.reader.hidden = false;
     ui.readerTitle.textContent = title;
-    ui.readerNav.hidden = true;
     ui.readerTitle.focus({ preventScroll: true });
     ui.reader.scrollIntoView({ block: 'nearest' });
     return loadReaderPage(reader, part ?? 1, part != null);
 }
 
+function updateReaderControls(reader) {
+    const busy = reader.controller !== null;
+    ui.readerNav.hidden = reader.previous === null && reader.next === null;
+    ui.readerPrevious.disabled = busy || reader.previous === null;
+    ui.readerNext.disabled = busy || reader.next === null;
+    ui.readerJump.hidden = reader.chunks < 2;
+    ui.readerJumpPart.max = reader.chunks;
+    ui.readerJumpPart.disabled = busy;
+    ui.readerJumpButton.disabled = busy;
+    ui.readerRetry.hidden = reader.retry === null;
+    ui.readerRetry.disabled = busy;
+}
+
+function focusReaderPart(part) {
+    const card = ui.readerParts.querySelector(`[data-part="${part}"]`);
+    if (!card) return false;
+    const oldTarget = ui.readerParts.querySelector('[data-current]');
+    if (oldTarget) delete oldTarget.dataset.current;
+    card.dataset.current = '';
+    card.open = true;
+    const caption = card.firstElementChild;
+    caption.focus({ preventScroll: true });
+    caption.scrollIntoView({ block: 'nearest' });
+    return true;
+}
+
 async function loadReaderPage(reader, part, locate = false) {
-    reader.controller?.abort();
+    if (state.reader !== reader || reader.controller) return;
+    reader.retry = null;
+    if (locate && focusReaderPart(part)) {
+        ui.readerJumpPart.value = part;
+        ui.readerStatus.textContent = reader.summary;
+        updateReaderControls(reader);
+        return;
+    }
     const controller = new AbortController();
     reader.controller = controller;
-    ui.readerPrevious.disabled = true;
-    ui.readerNext.disabled = true;
+    updateReaderControls(reader);
     ui.readerStatus.textContent = '正在读取文档片段…';
-    ui.readerParts.replaceChildren();
-    byId('evidence').scrollTop = 0;
     try {
         const response = await requests(endpoint(`documents/${reader.id}/content?part=${part}`), { signal: controller.signal });
         const { document: loaded, passages } = await response.json();
         if (state.reader !== reader || reader.controller !== controller) return;
         const first = passages[0].part;
         const last = passages.at(-1).part;
+        reader.chunks = loaded.chunks;
         reader.previous = first > 1 ? first - 1 : null;
         reader.next = last < loaded.chunks ? last + 1 : null;
-        ui.readerPrevious.disabled = reader.previous === null;
-        ui.readerNext.disabled = reader.next === null;
-        ui.readerNav.hidden = reader.previous === null && reader.next === null;
         ui.readerTitle.textContent = loaded.title;
-        ui.readerStatus.textContent = ui.readerNav.hidden ? `共 ${loaded.chunks} 个索引片段`
+        reader.summary = first === 1 && last === loaded.chunks ? `共 ${loaded.chunks} 个索引片段`
             : `第 ${first}–${last} 段，共 ${loaded.chunks} 段`;
-        let target;
+        ui.readerStatus.textContent = reader.summary;
+        ui.readerJumpPart.value = locate ? part : first;
+        const cards = document.createDocumentFragment();
         for (const passage of passages) {
             const card = create('details', 'source-card reader-passage');
+            card.dataset.part = passage.part;
             const summary = create('summary');
             summary.append(
                 create('span', 'source-number', String(passage.part)),
                 create('strong', 'source-title', passageLocation(passage))
             );
-            if (locate && passage.part === part) {
-                card.dataset.current = '';
-                target = summary;
-            }
             card.open = passage.part === (locate ? part : first);
-            card.append(summary, create('p', 'source-excerpt', passage.text));
-            ui.readerParts.append(card);
+            const hasHighlight = reader.highlight?.part === passage.part && reader.highlight.excerpt === passage.text;
+            card.append(summary, sourceExcerpt({ excerpt: passage.text, match: hasHighlight ? reader.highlight.match : null }));
+            cards.append(card);
         }
-        if (target) {
-            target.focus({ preventScroll: true });
-            target.scrollIntoView({ block: 'nearest' });
-        }
+        byId('evidence').scrollTop = 0;
+        ui.readerParts.replaceChildren(cards);
+        if (locate) focusReaderPart(part);
     } catch (error) {
         if (state.reader === reader && reader.controller === controller) {
-            ui.readerNav.hidden = true;
-            ui.readerStatus.textContent = error.message;
+            if ([401, 403, 404].includes(error.status)) {
+                reader.previous = null;
+                reader.next = null;
+                reader.chunks = 0;
+                reader.highlight = null;
+                ui.readerParts.replaceChildren();
+            }
+            if (retryableRequest(error.status)) reader.retry = { part, locate };
+            ui.readerStatus.textContent = error.status ? error.message : '暂时无法读取文档，请稍后重试。';
+        }
+    } finally {
+        if (state.reader === reader && reader.controller === controller) {
+            reader.controller = null;
+            updateReaderControls(reader);
         }
     }
 }
@@ -891,7 +934,7 @@ async function runUploadBatch(batch) {
                         for (const entry of batch.items) entry.file = null;
                         break;
                     }
-                    if (!retryableUpload(error.status)) item.file = null;
+                    if (!retryableRequest(error.status)) item.file = null;
                 } finally {
                     renderUploadErrors();
                 }
@@ -915,7 +958,7 @@ async function runUploadBatch(batch) {
     });
 }
 
-function retryableUpload(status) {
+function retryableRequest(status) {
     return !status || status === 408 || status === 409 || status === 429 || status >= 500;
 }
 
@@ -935,6 +978,16 @@ ui.readerPrevious.addEventListener('click', () => {
 ui.readerNext.addEventListener('click', () => {
     const reader = state.reader;
     if (reader?.next) void loadReaderPage(reader, reader.next);
+});
+ui.readerJump.addEventListener('submit', event => {
+    event.preventDefault();
+    const part = ui.readerJumpPart.valueAsNumber;
+    const reader = state.reader;
+    if (reader && Number.isInteger(part) && part >= 1 && part <= reader.chunks) void loadReaderPage(reader, part, true);
+});
+ui.readerRetry.addEventListener('click', () => {
+    const reader = state.reader;
+    if (reader?.retry) void loadReaderPage(reader, reader.retry.part, reader.retry.locate);
 });
 ui.filter.addEventListener('input', renderDocuments);
 byId('logout').addEventListener('click', async () => {

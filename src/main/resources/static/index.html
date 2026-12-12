@@ -131,10 +131,18 @@
             <button class="button small reader-back" id="reader-back" type="button">← 返回参考依据</button>
             <h2 class="reader-title" id="reader-title" tabindex="-1">文档片段</h2>
             <p class="evidence-tip" id="reader-status" role="status"></p>
-            <nav class="reader-nav" id="reader-nav" aria-label="索引片段翻页" hidden>
-                <button id="reader-previous" class="button small outline" type="button" disabled>上一组片段</button>
-                <button id="reader-next" class="button small outline" type="button" disabled>下一组片段</button>
-            </nav>
+            <div class="reader-controls">
+                <nav class="reader-nav" id="reader-nav" aria-label="索引片段翻页" hidden>
+                    <button id="reader-previous" class="button small outline" type="button" disabled>上一组片段</button>
+                    <button id="reader-next" class="button small outline" type="button" disabled>下一组片段</button>
+                </nav>
+                <form class="reader-jump" id="reader-jump" hidden>
+                    <label for="reader-jump-part">跳至片段</label>
+                    <input id="reader-jump-part" type="number" inputmode="numeric" min="1" max="180" step="1" required>
+                    <button id="reader-jump-button" class="button small outline" type="submit">跳转</button>
+                </form>
+                <button id="reader-retry" class="button small outline reader-retry" type="button" hidden>重试读取</button>
+            </div>
             <div class="sources" id="reader-parts"></div>
         </section>
     </aside>

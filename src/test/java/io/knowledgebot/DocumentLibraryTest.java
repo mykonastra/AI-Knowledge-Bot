@@ -17,6 +17,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -47,6 +48,39 @@ class DocumentLibraryTest {
                         error -> assertThat(error.status()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS));
         verifyNoInteractions(embeddings);
         verify(store, never()).upsert(anyString(), any(), anyList(), anyList());
+    }
+
+    @Test
+    void removingAnIndexDoesNotWaitForTheModel() {
+        String workspace = "github-101";
+        String id = "doc";
+        when(store.documents(workspace, id, 1))
+                .thenReturn(List.of(new ChromaStore.IndexedDocument(id, "手册.md", 1, 16, "now")));
+
+        gate.run(() -> {
+            library.remove(workspace, id);
+            return null;
+        });
+
+        verify(store).delete(workspace, id);
+        verifyNoInteractions(embeddings);
+    }
+
+    @Test
+    void storingAnIndexReleasesTheModelSlotAndStillSerializesOtherWrites() {
+        when(embeddings.embed(anyList())).thenReturn(List.of(new float[]{1f}));
+        doAnswer(invocation -> {
+            assertThat(gate.run(() -> "model available")).isEqualTo("model available");
+            assertThatThrownBy(() -> library.remove("github-202", "other"))
+                    .isInstanceOfSatisfying(ApiProblem.class,
+                            error -> assertThat(error.status()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS));
+            return null;
+        }).when(store).upsert(eq("github-101"), any(), anyList(), anyList());
+
+        var document = library.add("github-101", "手册.md", "内容。".getBytes(StandardCharsets.UTF_8));
+
+        assertThat(document.chunks()).isEqualTo(1);
+        verify(store, never()).delete(anyString(), anyString());
     }
 
     @Test
