@@ -4,20 +4,24 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.knowledgebot.Answers.Mode;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.ai.chat.messages.AssistantMessage;
-import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
 import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.ai.embedding.EmbeddingModel;
+import org.springframework.ai.ollama.OllamaChatModel;
+import org.springframework.ai.ollama.api.OllamaChatOptions;
 import org.springframework.http.codec.ServerSentEvent;
 import reactor.core.publisher.Flux;
+import tools.jackson.databind.ObjectMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -34,11 +38,17 @@ import static org.mockito.Mockito.when;
 class AnswersTest {
     private final ChromaStore store = mock(ChromaStore.class);
     private final EmbeddingModel embeddings = mock(EmbeddingModel.class);
-    private final ChatModel chat = mock(ChatModel.class);
+    private final OllamaChatModel chat = mock(OllamaChatModel.class);
     private final InferenceGate inference = new InferenceGate();
     private final Answers answers = new Answers(store, new QueryEmbeddings(embeddings, inference), chat, inference, new ObjectMapper(),
             new KnowledgeSettings(URI.create("http://localhost:8000"), true, 0.51,
                     URI.create("http://localhost:8080"), new KnowledgeSettings.OAuth(false, null, null, null)));
+
+    @BeforeEach
+    void configureChatOptions() {
+        when(chat.getOptions()).thenReturn(OllamaChatOptions.builder().model("test-chat-model")
+                .numPredict(240).seed(42).numThread(2).keepAlive("1m").build());
+    }
 
     @Test
     void missingEvidenceSkipsTheChatModel() {
@@ -74,6 +84,57 @@ class AnswersTest {
         var events = events("几点交班？", List.of("missing-a", "missing-b"), Mode.SEARCH);
         assertThat(events.getLast().data().toString()).contains("outcome=insufficient");
         verifyNoInteractions(chat, embeddings);
+    }
+
+    @Test
+    void exactLookupSucceedsWhileOtherRequestsAreWaitingForOneEmbedding() throws Exception {
+        var scope = List.of("manual");
+        var preflights = new CountDownLatch(8);
+        var modelStarted = new CountDownLatch(1);
+        var modelReady = new CountDownLatch(1);
+        var passage = new ChromaStore.Match("manual", "手册", "P1", 0, 1, "P1 在 10 分钟内确认。", 0.25);
+        when(store.hasDocuments("github-101", scope)).thenAnswer(invocation -> {
+            preflights.countDown();
+            return true;
+        });
+        when(embeddings.embed(anyString())).thenAnswer(invocation -> {
+            modelStarted.countDown();
+            if (!modelReady.await(10, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Test did not release the embedding");
+            }
+            return new float[]{1f};
+        });
+        when(store.query(eq("github-101"), eq(scope), any(float[].class), eq(4))).thenReturn(List.of(passage));
+        when(store.indexVersion("github-101")).thenReturn("current");
+        when(store.findTextPage("github-101", scope, TextSearch.exact("p1").storagePattern(), 0, 4))
+                .thenReturn(new ChromaStore.TextPage(List.of(passage), false));
+        var query = new Answers.Request("多久确认？", scope, Mode.SEARCH, null, List.of(), false);
+        var waiters = Flux.merge(IntStream.range(0, 8).mapToObj(index -> answers.stream("github-101", query)).toList())
+                .collectList().toFuture();
+        try {
+            assertThat(preflights.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(modelStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(waiters.isDone()).isFalse();
+            var exact = events("p1", scope, Mode.EXACT);
+            assertThat(exact.getLast().data().toString()).contains("outcome=matched");
+        } finally {
+            modelReady.countDown();
+        }
+        assertThat(waiters.get(5, TimeUnit.SECONDS).stream().filter(event -> "done".equals(event.event()))).hasSize(8);
+        verify(embeddings).embed(anyString());
+    }
+
+    @Test
+    void rawSearchReportsMissingIdentifiersAlongsideAvailableEvidence() {
+        var scope = List.of("manual");
+        when(store.hasDocuments("github-101", scope)).thenReturn(true);
+        when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
+        when(store.query(eq("github-101"), eq(scope), any(float[].class), eq(8))).thenReturn(List.of(
+                new ChromaStore.Match("manual", "手册", "P1 故障", 0, 1, "P1 在 10 分钟内确认。", 0.25)));
+        var result = events("P1 与 P42 故障需要多久确认？", scope, Mode.SEARCH);
+        assertThat(result.get(1).data().toString()).contains("P1 在 10 分钟内确认");
+        assertThat(result.getLast().data().toString()).contains("outcome=matched", "missingCodes=[p42]");
+        verifyNoInteractions(chat);
     }
 
     @Test
@@ -402,6 +463,16 @@ class AnswersTest {
     }
 
     @Test
+    void changingTheTimeUnitWhileKeepingTheNumberReturnsTheOriginalExcerpt() {
+        retrievedMatch(0.25, "告警发出后 10 分钟内确认，然后通知负责人。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"告警发出后 10 小时内确认。\",\"citations\":[1]}")));
+        var result = events();
+        assertThat(result.get(result.size() - 2).data().toString()).contains("10 分钟内确认").doesNotContain("小时");
+        assertThat(result.getLast().data().toString()).contains("outcome=excerpt", "cited=[1]");
+    }
+
+    @Test
     void anInventedTimeFallsBackToTheOriginalExcerpt() {
         retrievedMatch(0.25, "工作日 17:30 进行交接。");
         when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
@@ -444,6 +515,12 @@ class AnswersTest {
         verify(embeddings).embed(contains(latest + "\n" + earlier));
         var prompt = ArgumentCaptor.forClass(Prompt.class);
         verify(chat).stream(prompt.capture());
+        var options = (OllamaChatOptions) prompt.getValue().getOptions();
+        assertThat(options.getModel()).isEqualTo("test-chat-model");
+        assertThat(options.getNumPredict()).isEqualTo(240);
+        assertThat(options.getSeed()).isEqualTo(42);
+        assertThat(options.getNumThread()).isEqualTo(2);
+        assertThat(options.getKeepAlive()).isEqualTo("1m");
         var body = new ObjectMapper().readTree(prompt.getValue().getInstructions().getLast().getText());
         assertThat(body.path("question").asText()).isEqualTo(latest);
         assertThat(body.path("previousQuestions").path(0).asText()).isEqualTo(earlier);
@@ -454,10 +531,11 @@ class AnswersTest {
     void queryVectorsAreReusedOnlyWithinTheSameWorkspace() {
         when(embeddings.embed(anyString())).thenReturn(new float[]{1f}, new float[]{2f});
         var queryEmbeddings = new QueryEmbeddings(embeddings, inference);
-        assertThat(queryEmbeddings.embedIfNeeded("github-101", "几点交班？", () -> true).orElseThrow()).containsExactly(1f);
-        assertThat(queryEmbeddings.embedIfNeeded("github-101", "几点交班？", () -> false).orElseThrow()).containsExactly(1f);
-        assertThat(queryEmbeddings.embedIfNeeded("github-202", "几点交班？", () -> false)).isEmpty();
-        assertThat(queryEmbeddings.embedIfNeeded("github-202", "几点交班？", () -> true).orElseThrow()).containsExactly(2f);
+        var timeout = Duration.ofSeconds(4);
+        assertThat(queryEmbeddings.embedIfNeeded("github-101", "几点交班？", () -> true).block(timeout)).containsExactly(1f);
+        assertThat(queryEmbeddings.embedIfNeeded("github-101", "几点交班？", () -> false).block(timeout)).containsExactly(1f);
+        assertThat(queryEmbeddings.embedIfNeeded("github-202", "几点交班？", () -> false).block(timeout)).isNull();
+        assertThat(queryEmbeddings.embedIfNeeded("github-202", "几点交班？", () -> true).block(timeout)).containsExactly(2f);
         verify(embeddings, times(2)).embed(anyString());
     }
 

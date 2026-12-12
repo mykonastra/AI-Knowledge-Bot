@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { parseEvents } from './sse.mjs';
 
 const base = new URL(process.argv[2] ?? 'http://localhost:8080');
 const request = (path, options) => fetch(new URL(path, base), {
@@ -59,12 +60,7 @@ async function events(response) {
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type'), /^text\/event-stream/);
     assert.equal(response.headers.get('x-accel-buffering'), 'no');
-    const result = (await response.text()).trimEnd().split(/\r?\n\r?\n/).flatMap(frame => {
-        const lines = frame.split(/\r?\n/);
-        const name = lines.find(line => line.startsWith('event:'))?.slice(6).trim();
-        const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
-        return name && data ? [{ name, data: JSON.parse(data) }] : [];
-    });
+    const result = parseEvents(await response.text());
     assert.equal(result[0].name, 'status');
     assert.equal(result.at(-1).name, 'done', JSON.stringify(result.at(-1)));
     return result;
@@ -131,7 +127,11 @@ const compound = await events(await ask('P1 故障响应时限和复盘要求分
 const compoundSections = compound[1].data.map(source => source.section);
 assert.ok(compoundSections.includes('P1 故障响应') && compoundSections.includes('复盘'), JSON.stringify(compoundSections));
 assert.ok(!compoundSections.some(heading => heading.includes('P2')));
-console.log('多文档原文检索、范围切换及 P1 复盘小节回归通过');
+const partial = await events(await ask('P1 和 P42 故障分别需要多久确认？', { documentId: incidents.id, mode: 'search' }));
+assert.equal(partial.at(-1).data.outcome, 'matched');
+assert.deepEqual(partial.at(-1).data.missingCodes, ['p42']);
+assert.ok(partial.find(event => event.name === 'sources').data.some(source => source.section === 'P1 故障响应'));
+console.log('多文档原文检索、范围切换、P1 复盘及编号覆盖反馈通过');
 
 for (const mode of ['exact', 'search']) {
     const literal = await events(await ask('p1', { documentIds: [release.id, incidents.id], mode }));

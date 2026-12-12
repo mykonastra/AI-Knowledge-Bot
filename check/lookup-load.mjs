@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
+import { parseEvents } from './sse.mjs';
 
 const origin = new URL(process.argv[2] ?? 'http://127.0.0.1:8080');
 const batches = Number(process.argv[3] ?? 40);
@@ -31,14 +32,16 @@ async function lookup(query) {
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type'), /^text\/event-stream/);
     assert.match(response.headers.get('cache-control'), /no-store/);
-    const body = await response.text();
-    assert.doesNotMatch(body, /^event:token/m);
-    if (/^event:done\ndata:\{[^\n]*"outcome":"matched"/m.test(body)) {
-        assert.match(body, /^event:sources/m);
+    const events = parseEvents(await response.text());
+    assert.ok(events.every(event => event.name !== 'token'));
+    const terminal = events.at(-1);
+    if (terminal?.name === 'done' && terminal.data.outcome === 'matched') {
+        assert.ok(events.some(event => event.name === 'sources'));
         return performance.now() - start;
     }
-    assert.match(body, /^event:failure\ndata:.*请稍后重试/m);
-    assert.doesNotMatch(body, /暂时无法完成/);
+    assert.equal(terminal?.name, 'failure', JSON.stringify(events));
+    assert.equal(terminal.data.status, 429, terminal.data.message);
+    assert.match(terminal.data.message, /请稍后重试/);
     return null;
 }
 

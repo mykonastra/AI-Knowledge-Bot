@@ -8,9 +8,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
@@ -42,6 +39,8 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.multipart.MultipartFile;
 import reactor.core.publisher.Flux;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 @RestController
 final class KnowledgeController {
@@ -62,8 +61,8 @@ final class KnowledgeController {
     KnowledgeController(KnowledgeSettings settings, WorkspaceAccess access, DocumentLibrary library, Answers answers,
                         ChromaStore chroma, ApplicationAvailability availability, ObjectMapper json,
                         @Value("${spring.ai.ollama.base-url}") String ollamaBase,
-                        @Value("${spring.ai.ollama.chat.options.model}") String chatModel,
-                        @Value("${spring.ai.ollama.embedding.options.model}") String embeddingModel) {
+                        @Value("${spring.ai.ollama.chat.model}") String chatModel,
+                        @Value("${spring.ai.ollama.embedding.model}") String embeddingModel) {
         this.settings = settings;
         this.access = access;
         this.library = library;
@@ -78,7 +77,7 @@ final class KnowledgeController {
         ollama = RestClient.builder().requestFactory(requests).baseUrl(ollamaBase).build();
     }
 
-    record Session(boolean demoEnabled, boolean githubLogin, boolean privateAccess, String username, String model,
+    record Session(boolean demoEnabled, boolean githubLogin, boolean privateAccess, String username, String accountId, String model,
                    String csrfHeader, String csrfToken) {}
 
     record Question(@NotBlank @Size(max = 500) String question,
@@ -109,16 +108,17 @@ final class KnowledgeController {
 
     @GetMapping("/api/session")
     Session session(Authentication authentication, CsrfToken csrf) {
-        boolean privateAccess = access.userId(authentication) != null;
+        Long id = access.userId(authentication);
+        boolean privateAccess = id != null;
         String username = privateAccess ? ((OAuth2AuthenticationToken) authentication).getPrincipal().getAttribute("login") : null;
         boolean canAsk = settings.demoEnabled() || privateAccess;
-        return new Session(settings.demoEnabled(), settings.oauth().enabled(), privateAccess, username, chatModel,
+        return new Session(settings.demoEnabled(), settings.oauth().enabled(), privateAccess, username,
+                id == null ? null : id.toString(), chatModel,
                 canAsk ? csrf.getHeaderName() : null, canAsk ? csrf.getToken() : null);
     }
 
     @GetMapping(DOCUMENT_PATH)
-    ResponseEntity<List<ChromaStore.IndexedDocument>> documents(@PathVariable String scope, Authentication authentication)
-            throws JsonProcessingException {
+    ResponseEntity<List<ChromaStore.IndexedDocument>> documents(@PathVariable String scope, Authentication authentication) {
         String workspace = access.workspace(scope, authentication);
         var documents = library.list(workspace);
         String version = ChromaStore.sha256(json.writeValueAsBytes(List.of(workspace, documents)));

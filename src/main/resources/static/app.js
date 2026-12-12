@@ -47,24 +47,31 @@ function setReachability(status, label) {
     ui.reachability.setAttribute('aria-label', label);
 }
 
-async function checkHealth(waitingForDemo = false) {
+async function checkHealth(previous = null) {
+    let readiness = { indexReady: false, demoReady: false };
+    let healthy = false;
     try {
         const response = await fetch('/healthz', { cache: 'no-store', signal: AbortSignal.timeout(8500) });
-        const { indexReady, modelsReady, demoReady } = await response.json();
-        if (response.ok) {
+        readiness = (await response.json()) ?? {};
+        healthy = response.ok;
+        if (healthy) {
             setReachability('up', '本地模型就绪');
-        } else if (indexReady) {
-            setReachability('index', modelsReady ? '正在收录演示文档' : '索引就绪，模型暂不可用');
-            window.setTimeout(() => void checkHealth(demoReady === false), 8000);
+        } else if (readiness.indexReady) {
+            setReachability('index', readiness.modelsReady ? '正在收录演示文档' : '索引就绪，模型暂不可用');
         } else {
             setReachability('down', '服务未就绪');
-        }
-        if (waitingForDemo && demoReady && state.scope === 'demo') {
-            void loadDocuments();
         }
     } catch {
         setReachability('down', '服务未就绪');
     }
+    const scope = state.scope;
+    if (previous && readiness.indexReady && visibleScope() && !state.writing
+        && (!previous.indexReady || (scope === 'demo' && !previous.demoReady && readiness.demoReady))) {
+        void loadDocuments().then(result => {
+            if (result && state.scope === scope && !state.writing) libraryMessage('');
+        });
+    }
+    if (!healthy) window.setTimeout(() => void checkHealth(readiness), 8000);
 }
 
 function csrfHeaders() {
@@ -73,10 +80,20 @@ function csrfHeaders() {
 }
 
 async function requests(path, { allowNotModified = false, ...options } = {}) {
+    const privateRequest = path.startsWith('/api/workspaces/private/');
+    if (privateRequest && state.session?.accountId) {
+        const headers = new Headers(options.headers);
+        headers.set('X-KB-Account', state.session.accountId);
+        options.headers = headers;
+    }
     const response = await fetch(path, { cache: 'no-store', credentials: 'same-origin', ...options });
     if (response.ok || (allowNotModified && response.status === 304)) return response;
+    const authorizationFailed = response.status === 401 || response.status === 403;
+    if (authorizationFailed && privateRequest && state.scope === 'private' && state.session?.privateAccess) {
+        window.location.replace('/?workspace=private&auth=expired');
+    }
     const body = await response.json().catch(() => ({}));
-    const generic = response.status === 401 || response.status === 403
+    const generic = authorizationFailed
         ? '登录或操作授权已失效，请刷新页面后重试。' : '操作未完成，请稍后重试。';
     const error = new Error(body.message || generic);
     error.status = response.status;
@@ -163,7 +180,7 @@ function updateWelcome() {
     } else if (signedIn && state.documents.length > 0) {
         byId('welcome-description').textContent = '可在多份文档中提问或直接检索原文。点开引用可核对对应页码或小节。';
     } else if (signedIn) {
-        byId('welcome-description').textContent = '从左侧上传第一份 Markdown、TXT 或含文本层的 PDF。索引完成后即可提问。';
+        byId('welcome-description').textContent = '从左侧上传第一份 Markdown、TXT、Word DOCX 或含文本层的 PDF。索引完成后即可提问。';
     } else {
         byId('welcome-description').textContent = state.session.githubLogin
             ? '请用已获授权的 GitHub 账号登录，然后上传文档并提问。' : '此部署尚未配置 GitHub 登录。';
@@ -407,10 +424,13 @@ async function start() {
         byId('username').hidden = !username;
         byId('username').textContent = username ?? '';
         byId('model').textContent = model;
-        selectWorkspace(!demoEnabled || (params.get('workspace') === 'private' && privateAccess) ? 'private' : 'demo');
-        if (params.get('auth') === 'failed') {
-            libraryMessage('GitHub 登录未完成，或该账号尚未获得访问权限。', true);
-            announce(ui.libraryStatus.textContent);
+        selectWorkspace(!demoEnabled || params.get('workspace') === 'private' ? 'private' : 'demo');
+        const auth = params.get('auth');
+        if (auth === 'failed' || auth === 'expired') {
+            const message = auth === 'failed' ? 'GitHub 登录未完成，或该账号尚未获得访问权限。'
+                : privateAccess ? '登录状态已刷新，请重试上一操作。' : '私有空间的登录已失效，请重新登录。';
+            libraryMessage(message, !privateAccess);
+            announce(message);
         }
         if (params.has('auth') || params.has('workspace')) history.replaceState(null, '', '/');
     } catch (error) {
@@ -454,7 +474,7 @@ function appendTurn(question, mode, previousQuestions, streamDraft) {
     const turn = {
         row, question, mode, status, content, evidenceButton, exportButton, followupButton,
         workspace: state.scope, documentIds: [...state.documentIds], previousQuestions, streamDraft,
-        text: '', sources: [], cited: [], final: false, draftFrame: null, draftNode: null, pendingDraft: ''
+        text: '', sources: [], cited: [], missingCodes: [], final: false, draftFrame: null, draftNode: null, pendingDraft: ''
     };
     evidenceButton.addEventListener('click', () => setEvidence(turn, turn.cited[0] ?? 1, true));
     exportButton.addEventListener('click', () => exportTurn(turn));
@@ -586,7 +606,8 @@ function showAnswer(turn) {
             item.append(link, create('span', 'source-place', passageLocation(source)), sourceExcerpt(source));
             matches.append(item);
         }
-        turn.content.replaceChildren(matches);
+        const missing = turn.missingCodes.length ? create('p', 'lookup-coverage', missingLookupText(turn)) : null;
+        turn.content.replaceChildren(...(missing ? [missing, matches] : [matches]));
         return;
     }
     if (!turn.final || !turn.cited.length) {
@@ -608,6 +629,10 @@ function showAnswer(turn) {
     }
     nodes.push(document.createTextNode(turn.text.slice(offset)));
     turn.content.replaceChildren(...nodes);
+}
+
+function missingLookupText(turn) {
+    return `未找到编号 ${turn.missingCodes.map(code => code.toUpperCase()).join('、')} 的依据。`;
 }
 
 function setEvidence(turn, requestedNumber, focus = false) {
@@ -798,7 +823,8 @@ function turnText(turn) {
     const heading = turn.pager && !turn.pager.nav.hidden ? `命中原文（第 ${turn.pager.index + 1} 页）` : '命中原文';
     const history = turn.previousQuestions.length ? ['前文问题', ...turn.previousQuestions, ''] : [];
     const answerHeading = turn.status.dataset.outcome === 'excerpt' ? '原文摘录' : '回答';
-    return (searching ? ['检索词', turn.question, '', heading, ...references]
+    const coverage = searching && turn.missingCodes.length ? [missingLookupText(turn), ''] : [];
+    return (searching ? ['检索词', turn.question, '', ...coverage, heading, ...references]
         : [...history, '问题', turn.question, '', answerHeading, turn.text, '', '引用', ...references]).join('\n');
 }
 
@@ -938,6 +964,7 @@ function handleEvent(turn, event, data) {
                 break;
             }
             turn.cited = data.cited;
+            turn.missingCodes = data.missingCodes ?? [];
             if (turn.pager) {
                 turn.pager.previousCursor = data.previousCursor ?? null;
                 turn.pager.nextCursor = data.nextCursor ?? null;

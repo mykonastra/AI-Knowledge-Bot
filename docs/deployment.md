@@ -45,7 +45,7 @@ Caddy 在应用的索引探针 `/readyz` 返回 200 后启动，并为已解析�
 
 ## 4. 备份并验证恢复
 
-在低流量时段从项目目录运行。脚本会短暂停止应用和 Chroma，校验归档后启动先前运行的服务。归档包含文档索引和抽取文本，生成后请以私有文件保管。项目在 Git 和 Docker 构建中忽略根目录的 `backups/`。OAuth 配置及其他密钥需要单独保存。
+在低流量时段从项目目录运行。脚本会短暂停止应用和 Chroma，以只读方式备份现有 Chroma 容器实际挂载的数据卷，校验归档后启动先前运行的服务。恢复到外部数据卷后，仍可用同一命令备份。每个 Chroma 容器同时只能运行一次备份。归档包含文档索引和抽取文本，生成后请以私有文件保管。项目在 Git 和 Docker 构建中忽略根目录的 `backups/`。OAuth 配置及其他密钥需要单独保存。 [Docker 容器卷挂载](https://docs.docker.com/reference/cli/docker/container/run/#mount-volumes-from-container---volumes-from)
 
 ```bash
 mkdir -p backups

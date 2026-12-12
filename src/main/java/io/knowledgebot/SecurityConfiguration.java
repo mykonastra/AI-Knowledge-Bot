@@ -11,6 +11,10 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.authorization.AuthenticatedAuthorizationManager;
+import org.springframework.security.authorization.AuthorizationDecision;
+import org.springframework.security.authorization.AuthorizationManager;
+import org.springframework.security.authorization.AuthorizationManagers;
 import org.springframework.security.config.ObjectPostProcessor;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
@@ -26,6 +30,7 @@ import org.springframework.security.oauth2.core.OAuth2Error;
 import org.springframework.security.oauth2.core.user.OAuth2User;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.HttpStatusEntryPoint;
+import org.springframework.security.web.access.intercept.RequestAuthorizationContext;
 import org.springframework.security.web.header.HeaderWriterFilter;
 import org.springframework.util.StringUtils;
 
@@ -69,7 +74,7 @@ class SecurityConfiguration {
                         .requestMatchers(HttpMethod.GET, "/api/workspaces/demo/documents",
                                 "/api/workspaces/demo/documents/{id}/content").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/workspaces/demo/ask").permitAll()
-                        .requestMatchers("/api/workspaces/private/**").authenticated()
+                        .requestMatchers("/api/workspaces/private/**").access(privateSession(workspaceAccess))
                         .anyRequest().denyAll())
                 .requestCache(AbstractHttpConfigurer::disable)
                 .exceptionHandling(errors -> errors.authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
@@ -108,5 +113,17 @@ class SecurityConfiguration {
                     .failureHandler((request, response, exception) -> response.sendRedirect("/?auth=failed")));
         }
         return http.build();
+    }
+
+    private AuthorizationManager<RequestAuthorizationContext> privateSession(WorkspaceAccess access) {
+        return AuthorizationManagers.allOf(AuthenticatedAuthorizationManager.authenticated(), (authentication, context) -> {
+            // A tab can still hold another account's UI state after the session cookie changes.
+            String expected = context.getRequest().getHeader("X-KB-Account");
+            if (expected == null) {
+                return new AuthorizationDecision(true);
+            }
+            Long actual = access.userId(authentication.get());
+            return new AuthorizationDecision(actual != null && expected.equals(actual.toString()));
+        });
     }
 }

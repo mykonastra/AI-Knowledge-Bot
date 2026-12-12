@@ -7,7 +7,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.availability.ApplicationAvailability;
 import org.springframework.boot.availability.ReadinessState;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
-import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -87,6 +87,20 @@ class WorkspaceSecurityTest {
         mvc.perform(get("/api/workspaces/private/documents?owner=101").with(github(202)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$").isEmpty());
         mvc.perform(get("/api/workspaces/private/documents").with(github(303))).andExpect(status().isForbidden());
+    }
+
+    @Test
+    void aPrivateRequestFromATabWithAnotherAccountIsRejectedBeforeItReadsOrWrites() throws Exception {
+        String path = "/api/workspaces/private/documents";
+        var file = new MockMultipartFile("file", "notes.txt", "text/plain", new byte[]{65});
+        mvc.perform(get("/api/session").with(github(202))).andExpect(status().isOk())
+                .andExpect(jsonPath("$.accountId").value("202"));
+        mvc.perform(get(path).header("X-KB-Account", "101").with(github(202))).andExpect(status().isForbidden());
+        mvc.perform(multipart(path).file(file).header("X-KB-Account", "101").with(github(202)).with(csrf()))
+                .andExpect(status().isForbidden());
+        verifyNoInteractions(library);
+        mvc.perform(get(path).header("X-KB-Account", "202").with(github(202))).andExpect(status().isOk());
+        verify(library).list("github-202");
     }
 
     @Test

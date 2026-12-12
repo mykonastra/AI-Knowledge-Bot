@@ -23,24 +23,33 @@ compose() (
     MSYS_NO_PATHCONV=1 docker compose "${compose_files[@]}" "$@"
 )
 
-running=()
-for service in app chroma; do
-    container=$(compose ps --status running -q "$service")
-    if [[ -n $container ]]; then
-        running+=("$service")
-    fi
-done
+chroma=$(compose ps --all -q chroma)
+if [[ -z $chroma || $chroma == *$'\n'* ]]; then
+    printf 'Expected one existing Chroma container in this Compose project.\n' >&2
+    exit 1
+fi
+chroma_image=$(docker inspect --format '{{.Image}}' "$chroma")
 
 umask 077
 temporary=$(mktemp "$directory/.kb-backup.XXXXXX")
+snapshot=
+running=()
 cleanup() {
     local result=$?
     trap - EXIT
     if ! rm -f -- "$temporary"; then
         result=1
     fi
+    if [[ -n $snapshot && $(docker inspect --format '{{.State.Running}}' "$snapshot") == true ]]; then
+        if ! docker stop "$snapshot" >/dev/null; then
+            result=1
+        fi
+    fi
     if (( ${#running[@]} )) && ! compose start "${running[@]}" >&2; then
         printf 'Could not restart the previously running services.\n' >&2
+        result=1
+    fi
+    if [[ -n $snapshot ]] && ! docker rm "$snapshot" >/dev/null; then
         result=1
     fi
     exit "$result"
@@ -49,10 +58,23 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Pin the container's actual mounts, including an external volume selected during recovery.
+# A fixed name prevents overlapping backups of the same Chroma container.
+snapshot=$(MSYS_NO_PATHCONV=1 docker create --name "kb-backup-${chroma:0:24}" --network none \
+    --volumes-from "$chroma:ro" --entrypoint tar "$chroma_image" -C /data -czf - .)
+for service in app chroma; do
+    if [[ -n $(compose ps --status running -q "$service") ]]; then
+        running+=("$service")
+    fi
+done
 if (( ${#running[@]} )); then
     compose stop "${running[@]}" >&2
 fi
-compose run --rm --no-deps -T --entrypoint tar chroma -C /data -czf - . > "$temporary"
+docker start --attach "$snapshot" > "$temporary"
+if [[ $(docker inspect --format '{{.State.ExitCode}}' "$snapshot") != 0 ]]; then
+    printf 'Chroma archive creation failed.\n' >&2
+    exit 1
+fi
 tar -tzf "$temporary" | grep -Fx './chroma.sqlite3' >/dev/null
 ln -- "$temporary" "$archive"
 printf 'Saved Chroma backup to %s\n' "$archive"

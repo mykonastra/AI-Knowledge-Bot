@@ -9,32 +9,31 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.messages.SystemMessage;
 import org.springframework.ai.chat.messages.UserMessage;
-import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.prompt.Prompt;
-import org.springframework.ai.ollama.api.OllamaChatOptions;
+import org.springframework.ai.ollama.OllamaChatModel;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 @Service
 final class Answers {
@@ -46,6 +45,8 @@ final class Answers {
     private static final Pattern RECURRING_INTERVAL = Pattern.compile("每(?:隔)?([0-9]+(?:\\.[0-9]+)?(?:分钟|小时|秒|天|周|个月))");
     private static final Pattern RELATIVE_TIMING = Pattern.compile(
             "([0-9]+(?:\\.[0-9]+)?)(?:个)?(工作日|分钟|小时|秒|天|周|月|年)(以内|以前|之前|以后|之后|内|前|后)");
+    private static final Pattern TIME_QUANTITY = Pattern.compile(
+            "(?<![0-9.:])([0-9]+(?:\\.[0-9]+)?)\\s*(?:个\\s*)?(工作日|分钟|小时|秒钟?|天|周|月|年)");
     private static final Pattern NUMBER = Pattern.compile("[0-9]+(?:[.:][0-9]+)*(?:[%‰])?");
     private static final int MAX_SOURCES = 4;
     private static final int MAX_LOOKUP_OFFSET = DocumentLibrary.DOCUMENT_LIMIT * DocumentParser.MAX_CHUNKS;
@@ -68,7 +69,7 @@ final class Answers {
             """;
     private final ChromaStore store;
     private final QueryEmbeddings embeddings;
-    private final ChatModel chat;
+    private final OllamaChatModel chat;
     private final InferenceGate inference;
     private final ObjectMapper json;
     private final KnowledgeSettings settings;
@@ -91,7 +92,7 @@ final class Answers {
                                @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> previousQuestions,
                                List<PromptSource> sources) {}
 
-    Answers(ChromaStore store, QueryEmbeddings embeddings, ChatModel chat, InferenceGate inference, ObjectMapper json,
+    Answers(ChromaStore store, QueryEmbeddings embeddings, OllamaChatModel chat, InferenceGate inference, ObjectMapper json,
             KnowledgeSettings settings) {
         this.store = store;
         this.embeddings = embeddings;
@@ -104,13 +105,12 @@ final class Answers {
     Flux<ServerSentEvent<Object>> stream(String workspace, Request request) {
         var mode = request.mode();
         var context = QuestionContext.from(request.question(), request.previousQuestions());
+        var retrieval = mode == Mode.EXACT
+                ? lookup(() -> findOriginal(workspace, request.question(), request.documentIds(), request.cursor()))
+                : retrieve(workspace, context, request.documentIds(), mode);
         Flux<ServerSentEvent<Object>> answerEvents = Flux.concat(
                         Flux.just(event("status", Map.of("stage", "retrieving"))),
-                        Mono.fromCallable(() -> inference.lookup(() -> mode == Mode.EXACT
-                                        ? findOriginal(workspace, request.question(), request.documentIds(), request.cursor())
-                                        : retrieve(workspace, context, request.documentIds(), mode)))
-                                .subscribeOn(Schedulers.boundedElastic())
-                                .flatMapMany(found -> mode == Mode.ANSWER ? answer(context, found, request.streamDraft()) : search(found)))
+                        retrieval.flatMapMany(found -> mode == Mode.ANSWER ? answer(context, found, request.streamDraft()) : search(found)))
                 .onErrorResume(ApiProblem.class, error -> Flux.just(event("failure",
                         Map.of("message", error.getMessage(), "status", error.status().value()))))
                 .onErrorResume(error -> {
@@ -123,6 +123,10 @@ final class Answers {
                 .onBackpressureDrop()
                 .map(tick -> ServerSentEvent.<Object>builder().comment("keepalive").build())
                 .takeUntilOther(shared.then(Mono.just(true)))));
+    }
+
+    private <T> Mono<T> lookup(Supplier<T> operation) {
+        return Mono.fromCallable(() -> inference.lookup(operation)).subscribeOn(Schedulers.boundedElastic());
     }
 
     private Retrieval findOriginal(String workspace, String phrase, List<String> documentIds, String cursor) {
@@ -176,36 +180,39 @@ final class Answers {
         return List.copyOf(hits);
     }
 
-    private Retrieval retrieve(String workspace, QuestionContext context, List<String> documentIds, Mode mode) {
+    private Mono<Retrieval> retrieve(String workspace, QuestionContext context, List<String> documentIds, Mode mode) {
         String question = context.retrievalText();
         var requestedCodes = context.requiredCodes();
+        // The permit covers Chroma operations. Waiting for Ollama uses neither a permit nor a worker thread.
+        var semantic = embeddings.embedIfNeeded(workspace, question,
+                        () -> inference.lookup(() -> store.hasDocuments(workspace, documentIds)))
+                .subscribeOn(Schedulers.boundedElastic())
+                .flatMap(vector -> lookup(() -> vectorMatches(workspace, question, documentIds, requestedCodes, vector)))
+                .switchIfEmpty(Mono.just(new Retrieval(List.of(), requestedCodes)))
+                .onErrorResume(QueryEmbeddings.Unavailable.class, error -> {
+                    ApiProblem busy = error.getCause() instanceof ApiProblem problem
+                            && problem.status() == HttpStatus.TOO_MANY_REQUESTS ? problem : null;
+                    if (requestedCodes.isEmpty()) {
+                        return Mono.error(busy == null ? error : busy);
+                    }
+                    String fallback = busy == null ? "embeddingUnavailable" : "embeddingBusy";
+                    return lookup(() -> fallbackForCodes(workspace, documentIds, requestedCodes, fallback));
+                });
         if (mode == Mode.SEARCH && requestedCodes.contains(context.question().toLowerCase(Locale.ROOT))) {
             var criterion = TextSearch.exact(context.question());
-            var hits = exactSources(store.findText(workspace, documentIds, criterion.storagePattern(), MAX_SOURCES), criterion);
-            if (!hits.isEmpty()) {
-                return new Retrieval(hits, Set.of());
-            }
+            return lookup(() -> exactSources(store.findText(workspace, documentIds, criterion.storagePattern(), MAX_SOURCES), criterion))
+                    .filter(hits -> !hits.isEmpty())
+                    .map(hits -> new Retrieval(hits, Set.of()))
+                    .switchIfEmpty(semantic);
         }
-        Optional<float[]> vector;
-        try {
-            vector = embeddings.embedIfNeeded(workspace, question, () -> store.hasDocuments(workspace, documentIds));
-        } catch (QueryEmbeddings.Unavailable error) {
-            if (requestedCodes.isEmpty()) {
-                throw error;
-            }
-            return fallbackForCodes(workspace, documentIds, requestedCodes, "embeddingUnavailable");
-        } catch (ApiProblem problem) {
-            if (problem.status() != HttpStatus.TOO_MANY_REQUESTS || requestedCodes.isEmpty()) {
-                throw problem;
-            }
-            return fallbackForCodes(workspace, documentIds, requestedCodes, "embeddingBusy");
-        }
-        if (vector.isEmpty()) {
-            return new Retrieval(List.of(), requestedCodes);
-        }
+        return semantic;
+    }
+
+    private Retrieval vectorMatches(String workspace, String question, List<String> documentIds,
+                                    Set<String> requestedCodes, float[] vector) {
         var identifiers = TextSearch.identifiers(question);
         int candidates = identifiers.isEmpty() ? MAX_SOURCES : IDENTIFIER_CANDIDATES;
-        List<ChromaStore.Match> aboveThreshold = store.query(workspace, documentIds, vector.get(), candidates).stream()
+        List<ChromaStore.Match> aboveThreshold = store.query(workspace, documentIds, vector, candidates).stream()
                 .filter(match -> 1 - match.distance() >= settings.retrievalThreshold()).toList();
         var candidatesByRelevance = relevantSections(question, identifiers, aboveThreshold);
         if (requestedCodes.isEmpty()) {
@@ -301,17 +308,20 @@ final class Answers {
 
     private Flux<ServerSentEvent<Object>> search(Retrieval found) {
         var matchEvent = event("sources", found.sources());
-        boolean empty = found.sources().isEmpty();
-        String outcome = empty ? "insufficient" : "matched";
-        var completion = retrievalDone(outcome, found);
-        return empty ? Flux.just(matchEvent, event("replace", Map.of("text", NO_MATCHES)), completion)
-                : Flux.just(matchEvent, completion);
+        if (!found.sources().isEmpty()) {
+            return Flux.just(matchEvent, retrievalDone("matched", found));
+        }
+        String message = found.missingCodes().isEmpty() ? NO_MATCHES : missingEvidence(found.missingCodes());
+        return Flux.just(matchEvent, event("replace", Map.of("text", message)), retrievalDone("insufficient", found));
     }
 
     private ServerSentEvent<Object> retrievalDone(String outcome, Retrieval found) {
         var payload = new LinkedHashMap<String, Object>();
         payload.put("outcome", outcome);
         payload.put("cited", Set.of());
+        if (!found.missingCodes().isEmpty()) {
+            payload.put("missingCodes", List.copyOf(found.missingCodes()));
+        }
         if (found.previousCursor() != null) {
             payload.put("previousCursor", found.previousCursor());
         }
@@ -328,7 +338,7 @@ final class Answers {
         var sources = found.sources();
         var matchEvent = event("sources", sources);
         if (!found.missingCodes().isEmpty()) {
-            String message = "所选范围内找不到编号 " + String.join("、", found.missingCodes()) + " 的依据。";
+            String message = missingEvidence(found.missingCodes());
             return Flux.just(matchEvent, event("replace", Map.of("text", message)), retrievalDone("insufficient", found));
         }
         if (sources.isEmpty()) {
@@ -340,6 +350,10 @@ final class Answers {
         var response = inference.stream(() -> generate(context, sources, streamDraft))
                 .onErrorResume(Exception.class, error -> generationFallback(error, sources));
         return Flux.concat(Flux.just(matchEvent), response);
+    }
+
+    private String missingEvidence(Set<String> codes) {
+        return "所选范围内找不到编号 " + String.join("、", codes) + " 的依据。";
     }
 
     private Flux<ServerSentEvent<Object>> generationFallback(Exception error, List<Source> sources) {
@@ -360,11 +374,11 @@ final class Answers {
         String payload;
         try {
             payload = json.writeValueAsString(new PromptInput(context.question(), context.previousQuestions(), requestSources));
-        } catch (JsonProcessingException exception) {
+        } catch (JacksonException exception) {
             return Flux.error(new IllegalStateException("Could not encode prompt", exception));
         }
         var draft = new AnswerDraft(streamDraft);
-        var options = OllamaChatOptions.builder().format(answerSchema(sources.size())).build();
+        var options = chat.getOptions().mutate().format(answerSchema(sources.size())).build();
         String system = context.previousQuestions().isEmpty() ? SYSTEM : SYSTEM + FOLLOWUP_RULES;
         var prompt = new Prompt(List.of(new SystemMessage(system), new UserMessage(payload)), options);
         Flux<ServerSentEvent<Object>> tokens = Flux.defer(() -> chat.stream(prompt))
@@ -413,8 +427,11 @@ final class Answers {
         }
         Set<Integer> cited = new LinkedHashSet<>();
         for (JsonNode citation : citations) {
+            if (!citation.isIntegralNumber() || !citation.canConvertToInt()) {
+                return unverified();
+            }
             int number = citation.intValue();
-            if (!citation.isIntegralNumber() || !citation.canConvertToInt() || number < 1 || number > sources.size()) {
+            if (number < 1 || number > sources.size()) {
                 return unverified();
             }
             cited.add(number);
@@ -427,6 +444,7 @@ final class Answers {
                     sourceCodes(source).stream().anyMatch(requestedCodes::contains)).toList());
         }
         if (!supportedCodes.containsAll(TextSearch.explicitCodes(answer)) || introducesUnsupportedNumber(answer, supportingSources)
+                || introducesUnsupportedTimeQuantity(answer, supportingSources)
                 || dropsRecurringInterval(answer, supportingSources) || reversesRelativeTiming(answer, supportingSources)) {
             return originalExcerpts(supportingSources);
         }
@@ -459,6 +477,17 @@ final class Answers {
         return NUMBER.matcher(normalizeNumbers(draft)).results().anyMatch(result -> !numbers.contains(result.group()));
     }
 
+    private boolean introducesUnsupportedTimeQuantity(String draft, List<Source> supportingSources) {
+        Set<String> quantities = supportingSources.stream().flatMap(source -> timeQuantities(source.excerpt()))
+                .collect(Collectors.toSet());
+        return timeQuantities(draft).anyMatch(quantity -> !quantities.contains(quantity));
+    }
+
+    private Stream<String> timeQuantities(String text) {
+        return TIME_QUANTITY.matcher(normalizeNumbers(text)).results()
+                .map(match -> match.group(1) + match.group(2).replace("秒钟", "秒"));
+    }
+
     private String normalizeNumbers(String text) {
         return Normalizer.normalize(text, Normalizer.Form.NFKC)
                 .replaceAll("(?<=[0-9]),(?=[0-9]{3}(?:[^0-9]|$))", "")
@@ -489,7 +518,7 @@ final class Answers {
                 new RelativeTiming(match.group(1) + match.group(2), !match.group(3).endsWith("后")));
     }
 
-    private JsonNode parseAnswer(String draft) throws JsonProcessingException {
+    private JsonNode parseAnswer(String draft) {
         return json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(draft);
     }
 
@@ -570,7 +599,7 @@ final class Answers {
                 }
                 pendingSurrogate = text.substring(length);
                 return text.substring(0, length);
-            } catch (JsonProcessingException exception) {
+            } catch (JacksonException exception) {
                 answerClosed = true;
                 return "";
             }
@@ -595,7 +624,7 @@ final class Answers {
         private JsonNode parse() {
             try {
                 return parseAnswer(raw.toString());
-            } catch (JsonProcessingException exception) {
+            } catch (JacksonException exception) {
                 return null;
             }
         }

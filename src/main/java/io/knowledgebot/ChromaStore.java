@@ -18,7 +18,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -26,6 +25,7 @@ import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
+import tools.jackson.databind.JsonNode;
 
 @Component
 final class ChromaStore {
@@ -36,7 +36,7 @@ final class ChromaStore {
     private final ConcurrentHashMap<String, AtomicLong> workspaceUpdates = new ConcurrentHashMap<>();
     private volatile String collectionId;
 
-    ChromaStore(KnowledgeSettings settings, @Value("${spring.ai.ollama.embedding.options.model}") String model) {
+    ChromaStore(KnowledgeSettings settings, @Value("${spring.ai.ollama.embedding.model}") String model) {
         var requestFactory = new JdkClientHttpRequestFactory(HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(3)).build());
         requestFactory.setReadTimeout(Duration.ofSeconds(12));

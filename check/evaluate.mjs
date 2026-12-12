@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { parseEvents } from './sse.mjs';
 
 const base = new URL(process.argv[2] ?? 'http://localhost:8080');
 const titles = {
@@ -47,15 +48,6 @@ const cases = [
 
 function request(path, options = {}) {
     return fetch(new URL(path, base), { signal: AbortSignal.timeout(170_000), ...options });
-}
-
-function parseEvents(text) {
-    return text.split(/\r?\n\r?\n/).flatMap(frame => {
-        const fields = frame.split(/\r?\n/);
-        const name = fields.find(line => line.startsWith('event:'))?.slice(6).trim();
-        const data = fields.filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
-        return name && data ? [{ name, data: JSON.parse(data) }] : [];
-    });
 }
 
 const sessionResponse = await request('/api/session');

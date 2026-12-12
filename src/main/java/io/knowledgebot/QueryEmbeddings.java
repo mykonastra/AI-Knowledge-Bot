@@ -8,11 +8,11 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
 import java.util.function.BooleanSupplier;
 
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.stereotype.Component;
+import reactor.core.publisher.Mono;
 
 @Component
 final class QueryEmbeddings {
@@ -34,16 +34,19 @@ final class QueryEmbeddings {
         }
     }
 
-    Optional<float[]> embedIfNeeded(String workspace, String question, BooleanSupplier hasDocuments) {
+    Mono<float[]> embedIfNeeded(String workspace, String question, BooleanSupplier hasDocuments) {
         Key key = new Key(workspace, ChromaStore.sha256(question.getBytes(StandardCharsets.UTF_8)));
-        var cached = cachedVector(key);
-        if (cached.isPresent()) {
-            return cached;
-        }
-        if (!hasDocuments.getAsBoolean()) {
-            return Optional.empty();
-        }
-        return Optional.of(await(sharedVector(key, question)));
+        return Mono.defer(() -> {
+            var cached = cachedVector(key);
+            if (cached.isPresent()) {
+                return Mono.just(cached.get());
+            }
+            if (!hasDocuments.getAsBoolean()) {
+                return Mono.empty();
+            }
+            // A cancelled HTTP request only detaches its own subscriber from the shared work.
+            return Mono.fromFuture(sharedVector(key, question), true);
+        });
     }
 
     private CompletableFuture<float[]> sharedVector(Key key, String question) {
@@ -56,7 +59,12 @@ final class QueryEmbeddings {
             if (running != null && !running.isDone()) {
                 return running;
             }
-            var started = inference.submit(() -> embedAndCache(key, question));
+            CompletableFuture<float[]> started;
+            try {
+                started = inference.submit(() -> embedAndCache(key, question));
+            } catch (ApiProblem busy) {
+                throw new Unavailable(busy);
+            }
             inFlight.put(key, started);
             started.whenComplete((vector, error) -> {
                 synchronized (cache) {
@@ -64,24 +72,6 @@ final class QueryEmbeddings {
                 }
             });
             return started;
-        }
-    }
-
-    private float[] await(CompletableFuture<float[]> pending) {
-        try {
-            // Request cancellation stops this wait. The same computation may still have other callers.
-            return pending.get();
-        } catch (InterruptedException exception) {
-            Thread.currentThread().interrupt();
-            throw new CancellationException("Question embedding wait interrupted");
-        } catch (ExecutionException exception) {
-            if (exception.getCause() instanceof RuntimeException cause) {
-                throw cause;
-            }
-            if (exception.getCause() instanceof Error cause) {
-                throw cause;
-            }
-            throw new IllegalStateException("Question embedding failed", exception.getCause());
         }
     }
 

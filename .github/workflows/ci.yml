@@ -26,6 +26,7 @@ jobs:
           node --check check/benchmark.mjs
           node --check check/lookup-load.mjs
           node --check check/evaluate.mjs
+          node --check check/sse.mjs
           bash -n deploy/backup.sh
           bash -n deploy/healthcheck.sh
       - run: |

@@ -1,9 +1,7 @@
 package io.knowledgebot;
 
 import java.time.Duration;
-import java.util.Optional;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -34,23 +32,21 @@ class QueryEmbeddingsTest {
             }
             return new float[]{1f};
         });
-        var firstResult = new CompletableFuture<Optional<float[]>>();
-        var secondResult = new CompletableFuture<Optional<float[]>>();
-        Thread first = Thread.startVirtualThread(() -> query(firstResult));
+        var first = queries.embedIfNeeded("github-101", "几点交接？", () -> true).toFuture();
 
         try {
             assertThat(started.await(4, TimeUnit.SECONDS)).isTrue();
-            Thread second = Thread.startVirtualThread(() -> query(secondResult));
-            waitUntilWaiting(second);
-            assertThat(queries.embedIfNeeded("github-101", "几点交接？", () -> false)).isEmpty();
-            assertThatThrownBy(() -> queries.embedIfNeeded("github-202", "几点交接？", () -> true))
-                    .isInstanceOfSatisfying(ApiProblem.class,
-                            error -> assertThat(error.status()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS));
-            first.interrupt();
-            assertThatThrownBy(() -> firstResult.get(4, TimeUnit.SECONDS)).isInstanceOf(CancellationException.class);
-            assertThat(secondResult.isDone()).isFalse();
+            var second = queries.embedIfNeeded("github-101", "几点交接？", () -> true).toFuture();
+            assertThat(queries.embedIfNeeded("github-101", "几点交接？", () -> false).block(Duration.ofSeconds(4))).isNull();
+            assertThatThrownBy(() -> queries.embedIfNeeded("github-202", "几点交接？", () -> true)
+                    .block(Duration.ofSeconds(4)))
+                    .hasCauseInstanceOf(ApiProblem.class)
+                    .satisfies(error -> assertThat(((ApiProblem) error.getCause()).status()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS));
+            assertThat(first.cancel(false)).isTrue();
+            assertThatThrownBy(() -> first.get(4, TimeUnit.SECONDS)).isInstanceOf(CancellationException.class);
+            assertThat(second.isDone()).isFalse();
             complete.countDown();
-            assertThat(secondResult.get(4, TimeUnit.SECONDS).orElseThrow()).containsExactly(1f);
+            assertThat(second.get(4, TimeUnit.SECONDS)).containsExactly(1f);
             verify(model).embed(anyString());
         } finally {
             complete.countDown();
@@ -60,34 +56,18 @@ class QueryEmbeddingsTest {
     @Test
     void failedEmbeddingCanBeRetriedWithoutReusingTheFailedComputation() {
         when(model.embed(anyString())).thenThrow(new IllegalStateException("temporary")).thenReturn(new float[]{2f});
-        assertThatThrownBy(() -> queries.embedIfNeeded("github-101", "几点交接？", () -> true))
+        assertThatThrownBy(() -> queries.embedIfNeeded("github-101", "几点交接？", () -> true).block(Duration.ofSeconds(4)))
                 .isInstanceOf(IllegalStateException.class).hasMessage("temporary");
-        assertThat(queries.embedIfNeeded("github-101", "几点交接？", () -> true).orElseThrow()).containsExactly(2f);
+        assertThat(queries.embedIfNeeded("github-101", "几点交接？", () -> true).block(Duration.ofSeconds(4))).containsExactly(2f);
         verify(model, times(2)).embed(anyString());
     }
 
     @Test
     void aNonFiniteQueryVectorIsRejectedAndCanBeRecalculated() {
         when(model.embed(anyString())).thenReturn(new float[]{Float.NaN}, new float[]{1f});
-        assertThatThrownBy(() -> queries.embedIfNeeded("github-101", "几点交接？", () -> true))
+        assertThatThrownBy(() -> queries.embedIfNeeded("github-101", "几点交接？", () -> true).block(Duration.ofSeconds(4)))
                 .isInstanceOf(IllegalStateException.class);
-        assertThat(queries.embedIfNeeded("github-101", "几点交接？", () -> true).orElseThrow()).containsExactly(1f);
+        assertThat(queries.embedIfNeeded("github-101", "几点交接？", () -> true).block(Duration.ofSeconds(4))).containsExactly(1f);
         verify(model, times(2)).embed(anyString());
-    }
-
-    private void query(CompletableFuture<Optional<float[]>> result) {
-        try {
-            result.complete(queries.embedIfNeeded("github-101", "几点交接？", () -> true));
-        } catch (RuntimeException exception) {
-            result.completeExceptionally(exception);
-        }
-    }
-
-    private void waitUntilWaiting(Thread thread) throws InterruptedException {
-        long deadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
-        while (thread.getState() != Thread.State.WAITING && thread.isAlive() && System.nanoTime() < deadline) {
-            Thread.sleep(5);
-        }
-        assertThat(thread.getState()).isEqualTo(Thread.State.WAITING);
     }
 }
