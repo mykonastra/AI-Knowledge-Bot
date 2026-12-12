@@ -8,7 +8,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
@@ -19,6 +21,7 @@ import jakarta.validation.constraints.Size;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.availability.ApplicationAvailability;
 import org.springframework.boot.availability.ReadinessState;
+import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -49,13 +52,14 @@ final class KnowledgeController {
     private final DocumentLibrary library;
     private final Answers answers;
     private final ChromaStore chroma;
+    private final ObjectMapper json;
     private final RestClient ollama;
     private final String chatModel;
     private final String embeddingModel;
     private final ApplicationAvailability availability;
 
     KnowledgeController(KnowledgeSettings settings, WorkspaceAccess access, DocumentLibrary library, Answers answers,
-                        ChromaStore chroma, ApplicationAvailability availability,
+                        ChromaStore chroma, ApplicationAvailability availability, ObjectMapper json,
                         @Value("${spring.ai.ollama.base-url}") String ollamaBase,
                         @Value("${spring.ai.ollama.chat.options.model}") String chatModel,
                         @Value("${spring.ai.ollama.embedding.options.model}") String embeddingModel) {
@@ -64,6 +68,7 @@ final class KnowledgeController {
         this.library = library;
         this.answers = answers;
         this.chroma = chroma;
+        this.json = json;
         this.chatModel = chatModel;
         this.embeddingModel = embeddingModel;
         this.availability = availability;
@@ -111,8 +116,12 @@ final class KnowledgeController {
     }
 
     @GetMapping(DOCUMENT_PATH)
-    List<ChromaStore.IndexedDocument> documents(@PathVariable String scope, Authentication authentication) {
-        return library.list(access.workspace(scope, authentication));
+    ResponseEntity<List<ChromaStore.IndexedDocument>> documents(@PathVariable String scope, Authentication authentication)
+            throws JsonProcessingException {
+        String workspace = access.workspace(scope, authentication);
+        var documents = library.list(workspace);
+        String version = ChromaStore.sha256(json.writeValueAsBytes(List.of(workspace, documents)));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).eTag(version).body(documents);
     }
 
     @GetMapping(DOCUMENT_PATH + "/{id}/content")

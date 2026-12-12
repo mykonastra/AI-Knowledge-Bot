@@ -38,7 +38,7 @@ import reactor.core.scheduler.Schedulers;
 final class Answers {
     static final String NO_EVIDENCE = "没有找到足够的资料来回答这个问题。";
     static final String UNVERIFIED = "检索到了相关资料，但未能生成带有效引用的答案。请查看右侧原文，或换一种问法。";
-    static final String CURSOR_FORMAT = "[1-9][0-9]{0,3}\\.[a-f0-9]{64}";
+    static final String CURSOR_FORMAT = "(?:0|[1-9][0-9]{0,3})\\.[a-f0-9]{64}";
     private static final String NO_MATCHES = "所选范围内没有找到相关原文。";
     private static final Pattern ANSWER_START = Pattern.compile("\"answer\"\\s*:\\s*\"");
     private static final Pattern RECURRING_INTERVAL = Pattern.compile("每(?:隔)?([0-9]+(?:\\.[0-9]+)?(?:分钟|小时|秒|天|周|个月))");
@@ -75,9 +75,9 @@ final class Answers {
                    List<String> previousQuestions, boolean streamDraft) {}
     record Source(int number, String documentId, String title, String section, int page, int part, String excerpt,
                   @JsonInclude(JsonInclude.Include.NON_NULL) TextSearch.Range match) {}
-    private record Retrieval(List<Source> sources, Set<String> missingCodes, String nextCursor) {
+    private record Retrieval(List<Source> sources, Set<String> missingCodes, String previousCursor, String nextCursor) {
         Retrieval(List<Source> sources, Set<String> missingCodes) {
-            this(sources, missingCodes, null);
+            this(sources, missingCodes, null, null);
         }
     }
     private record PromptSource(int number, String title, String section, String text) {}
@@ -129,8 +129,9 @@ final class Answers {
             int offset = cursorOffset(cursor, key);
             var page = store.findTextPage(workspace, documentIds, criterion.storagePattern(), offset, MAX_SOURCES);
             if (version.equals(store.indexVersion(workspace))) {
+                String previousCursor = offset == 0 ? null : cursorFor(offset - MAX_SOURCES, key);
                 String nextCursor = page.hasMore() ? cursorFor(offset + MAX_SOURCES, key) : null;
-                return new Retrieval(exactSources(page.matches(), criterion), Set.of(), nextCursor);
+                return new Retrieval(exactSources(page.matches(), criterion), Set.of(), previousCursor, nextCursor);
             }
             if (cursor != null) {
                 break;
@@ -144,7 +145,7 @@ final class Answers {
             return 0;
         }
         int offset = Integer.parseInt(cursor.substring(0, cursor.indexOf('.')));
-        if (offset >= MAX_LOOKUP_OFFSET || !cursor.equals(cursorFor(offset, key))) {
+        if (offset >= MAX_LOOKUP_OFFSET || offset % MAX_SOURCES != 0 || !cursor.equals(cursorFor(offset, key))) {
             throw staleCursor();
         }
         return offset;
@@ -276,8 +277,16 @@ final class Answers {
         var matchEvent = event("sources", found.sources());
         boolean empty = found.sources().isEmpty();
         String outcome = empty ? "insufficient" : "matched";
-        var completion = found.nextCursor() == null ? done(outcome, Set.of())
-                : event("done", Map.of("outcome", outcome, "cited", Set.of(), "nextCursor", found.nextCursor()));
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("outcome", outcome);
+        payload.put("cited", Set.of());
+        if (found.previousCursor() != null) {
+            payload.put("previousCursor", found.previousCursor());
+        }
+        if (found.nextCursor() != null) {
+            payload.put("nextCursor", found.nextCursor());
+        }
+        var completion = event("done", payload);
         return empty ? Flux.just(matchEvent, event("replace", Map.of("text", NO_MATCHES)), completion)
                 : Flux.just(matchEvent, completion);
     }

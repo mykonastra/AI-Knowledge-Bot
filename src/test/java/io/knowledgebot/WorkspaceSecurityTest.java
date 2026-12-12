@@ -8,6 +8,7 @@ import org.springframework.boot.availability.ApplicationAvailability;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockMultipartFile;
@@ -19,6 +20,7 @@ import org.springframework.test.web.servlet.request.RequestPostProcessor;
 
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.never;
@@ -31,6 +33,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -66,6 +69,33 @@ class WorkspaceSecurityTest {
         mvc.perform(get("/api/workspaces/private/documents?owner=101").with(github(202)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$").isEmpty());
         mvc.perform(get("/api/workspaces/private/documents").with(github(303))).andExpect(status().isForbidden());
+    }
+
+    @Test
+    void documentListRevalidationChecksTheAccountAndCurrentContents() throws Exception {
+        String path = "/api/workspaces/private/documents";
+        when(library.list("github-101")).thenReturn(List.of());
+        when(library.list("github-202")).thenReturn(List.of());
+        String tag = mvc.perform(get(path).with(github(101)))
+                .andExpect(status().isOk())
+                .andExpect(header().exists(HttpHeaders.ETAG))
+                .andReturn().getResponse().getHeader(HttpHeaders.ETAG);
+
+        mvc.perform(get(path).with(github(101)).header(HttpHeaders.IF_NONE_MATCH, tag))
+                .andExpect(status().isNotModified()).andExpect(content().string(""))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, containsString("no-store")));
+        mvc.perform(get(path).with(github(202)).header(HttpHeaders.IF_NONE_MATCH, tag))
+                .andExpect(status().isOk()).andExpect(header().string(HttpHeaders.ETAG, not(tag)));
+        mvc.perform(get(path).header(HttpHeaders.IF_NONE_MATCH, tag))
+                .andExpect(status().isUnauthorized()).andExpect(header().doesNotExist(HttpHeaders.ETAG));
+        mvc.perform(get(path).with(github(303)).header(HttpHeaders.IF_NONE_MATCH, tag))
+                .andExpect(status().isForbidden()).andExpect(header().doesNotExist(HttpHeaders.ETAG));
+
+        when(library.list("github-101")).thenReturn(List.of(
+                new ChromaStore.IndexedDocument("one", "新规程.md", 2, 10, "now")));
+        mvc.perform(get(path).with(github(101)).header(HttpHeaders.IF_NONE_MATCH, tag))
+                .andExpect(status().isOk()).andExpect(header().string(HttpHeaders.ETAG, not(tag)))
+                .andExpect(jsonPath("$[0].title").value("新规程.md"));
     }
 
     @Test

@@ -19,6 +19,12 @@ assert.equal((await request('/api/workspaces/private/documents')).status, 401);
 
 const list = await request('/api/workspaces/demo/documents');
 assert.equal(list.status, 200);
+const listTag = list.headers.get('etag');
+assert.ok(listTag);
+const unchangedList = await request('/api/workspaces/demo/documents', { headers: { 'If-None-Match': listTag } });
+assert.equal(unchangedList.status, 304);
+assert.equal(await unchangedList.text(), '');
+assert.match(unchangedList.headers.get('cache-control'), /no-store/);
 const documents = await list.json();
 assert.equal(documents.length, 4);
 const release = documents.find(doc => doc.title === '版本发布规范.md');
@@ -148,7 +154,7 @@ console.log('编号直查、精确查找、高亮偏移、字面标点及无依�
 const unrelated = await events(await ask('土星环的主要化学成分是什么？'));
 assert.equal(unrelated.at(-1).data.outcome, 'insufficient');
 assert.equal(unrelated.filter(event => event.name === 'token').length, 0, '缺少证据时不应调生成模型。');
-console.log('无证据拒答、文档阅读、CSRF 和匿名私有访问检查通过');
+console.log('无证据拒答、列表条件请求、文档阅读、CSRF 和匿名私有访问检查通过');
 
 for (let batch = 0; batch < 5; batch++) {
     await Promise.all(Array.from({ length: 8 }, async () => {

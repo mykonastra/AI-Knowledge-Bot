@@ -6,7 +6,8 @@ const ui = {
     followupContext: byId('followup-context'), followupContextText: byId('followup-context-text'),
     thread: byId('thread'), turns: byId('turns'), sources: byId('sources'), welcome: byId('welcome'),
     list: byId('document-list'), file: byId('file'), count: byId('document-count'),
-    upload: byId('upload'), libraryStatus: byId('library-status'), reachability: byId('reachability'),
+    upload: byId('upload'), refreshLibrary: byId('library-refresh'), selectionRequired: byId('selection-required'),
+    libraryStatus: byId('library-status'), reachability: byId('reachability'),
     filter: byId('document-filter'), uploadErrors: byId('upload-errors'),
     uploadActions: byId('upload-actions'), resumeUploads: byId('resume-uploads'), pauseUploads: byId('pause-uploads'),
     references: byId('reference-panel'), reader: byId('document-reader'),
@@ -17,7 +18,8 @@ const ui = {
 };
 const state = {
     session: null, scope: null, documentIds: new Set(), documents: [], turns: [], active: null,
-    sourceTurn: null, reader: null, loading: false, writing: false, listVersion: 0, previousQuestions: [], uploadBatch: null
+    sourceTurn: null, reader: null, loading: false, writing: false, listVersion: 0, listTag: null,
+    selectionRequired: false, previousQuestions: [], uploadBatch: null
 };
 
 function create(tag, className, text) {
@@ -62,9 +64,9 @@ function csrfHeaders() {
     return { [state.session.csrfHeader]: state.session.csrfToken };
 }
 
-async function requests(path, options = {}) {
+async function requests(path, { allowNotModified = false, ...options } = {}) {
     const response = await fetch(path, { cache: 'no-store', credentials: 'same-origin', ...options });
-    if (response.ok) return response;
+    if (response.ok || (allowNotModified && response.status === 304)) return response;
     const body = await response.json().catch(() => ({}));
     const generic = response.status === 401 || response.status === 403
         ? '登录或操作授权已失效，请刷新页面后重试。' : '操作未完成，请稍后重试。';
@@ -101,7 +103,7 @@ function renderUploadErrors() {
 }
 
 function updateComposer() {
-    const ready = visibleScope() && state.documents.length > 0 && !state.loading && !state.writing;
+    const ready = visibleScope() && state.documents.length > 0 && !state.loading && !state.writing && !state.selectionRequired;
     const mode = ui.mode.value;
     const searching = mode !== 'answer';
     const hints = {
@@ -110,7 +112,7 @@ function updateComposer() {
         exact: '输入原文词句或编号，例如 P1…'
     };
     ui.question.disabled = !ready;
-    ui.question.placeholder = ready ? hints[mode] : '文档就绪后可开始检索';
+    ui.question.placeholder = state.selectionRequired ? '请先重新选择检索范围' : ready ? hints[mode] : '文档就绪后可开始检索';
     ui.send.disabled = !ready || !ui.question.value.trim() || !!state.active;
     ui.send.hidden = !!state.active;
     ui.stop.hidden = !state.active;
@@ -123,6 +125,8 @@ function updateComposer() {
     byId('character-count').textContent = `${ui.question.value.length} / 500`;
     byId('reset-chat').disabled = state.turns.length === 0;
     ui.upload.disabled = !canWriteDocument();
+    ui.refreshLibrary.disabled = !visibleScope() || state.loading || state.writing || !!state.active;
+    ui.selectionRequired.hidden = !state.selectionRequired;
     updateUploadControls();
 }
 
@@ -139,7 +143,8 @@ function updateWelcome() {
     byId('active-scope').textContent = isPrivate ? '私有空间' : state.scope === 'demo' ? '公开演示' : '知识库问答';
     const selected = state.documentIds.size;
     const onlyTitle = state.documents.find(doc => state.documentIds.has(doc.id))?.title;
-    byId('active-document').textContent = selected > 1 ? '已选 ' + selected + ' 份文档' : onlyTitle ?? '全部文档';
+    byId('active-document').textContent = state.selectionRequired ? '待选择检索范围'
+        : selected > 1 ? '已选 ' + selected + ' 份文档' : onlyTitle ?? '全部文档';
     byId('context-label').textContent = isPrivate ? '仅当前账号可访问' : '发布与应急运维';
     byId('welcome-title').textContent = isPrivate && !signedIn ? '进入私有知识空间' : '从资料中找到答案';
     if (!state.session) {
@@ -155,16 +160,17 @@ function updateWelcome() {
             ? '请用已获授权的 GitHub 账号登录，然后上传文档并提问。' : '此部署尚未配置 GitHub 登录。';
     }
     byId('welcome-login').hidden = !isPrivate || signedIn || !state.session?.githubLogin;
-    byId('suggestions').hidden = state.scope !== 'demo' || state.documents.length === 0 || selected > 0;
+    byId('suggestions').hidden = state.scope !== 'demo' || state.documents.length === 0 || selected > 0 || state.selectionRequired;
     ui.welcome.hidden = state.turns.length > 0;
     ui.turns.hidden = state.turns.length === 0;
 }
 
-function renderLibrary() {
+function renderLibrary(redrawDocuments = true) {
     byId('demo-tab').hidden = !state.session?.demoEnabled;
     byId('demo-tab').setAttribute('aria-pressed', String(state.scope === 'demo'));
     byId('private-tab').setAttribute('aria-pressed', String(state.scope === 'private'));
     ui.upload.hidden = state.scope !== 'private' || !state.session?.privateAccess;
+    ui.refreshLibrary.hidden = !visibleScope();
     ui.count.textContent = visibleScope() && !state.loading ? String(state.documents.length) : '';
     const hint = byId('library-hint');
     hint.textContent = state.loading ? '正在读取文档列表。'
@@ -173,9 +179,9 @@ function renderLibrary() {
         : '可批量上传 Markdown、TXT 和 PDF，单份最多 6 MB。';
     ui.filter.hidden = state.documents.length < 2;
     byId('document-scope-hint').hidden = state.documents.length < 2;
-    renderDocuments();
+    if (redrawDocuments) renderDocuments();
+    else updateComposer();
     renderUploadErrors();
-    updateComposer();
 }
 
 function renderDocuments() {
@@ -188,6 +194,7 @@ function renderDocuments() {
         reset.type = 'button';
         reset.addEventListener('click', () => {
             state.documentIds.clear();
+            state.selectionRequired = false;
             renderSelection();
         });
         all.append(reset);
@@ -201,14 +208,16 @@ function renderDocuments() {
 function renderSelection() {
     const reset = ui.list.querySelector('.document-all');
     if (reset) {
-        reset.setAttribute('aria-pressed', String(state.documentIds.size === 0));
-        reset.parentElement.classList.toggle('active', state.documentIds.size === 0);
+        const allSelected = state.documentIds.size === 0 && !state.selectionRequired;
+        reset.setAttribute('aria-pressed', String(allSelected));
+        reset.parentElement.classList.toggle('active', allSelected);
     }
     for (const checkbox of ui.list.querySelectorAll('.document-checkbox')) {
         checkbox.checked = state.documentIds.has(checkbox.value);
         checkbox.closest('.document-item').classList.toggle('active', checkbox.checked);
     }
     updateWelcome();
+    updateComposer();
 }
 
 function documentRow(doc) {
@@ -220,6 +229,7 @@ function documentRow(doc) {
     checkbox.addEventListener('change', () => {
         if (checkbox.checked) state.documentIds.add(doc.id);
         else state.documentIds.delete(doc.id);
+        state.selectionRequired = false;
         renderSelection();
     });
     label.title = `${doc.title}（${doc.chunks} 段）`;
@@ -240,6 +250,15 @@ function documentRow(doc) {
     return row;
 }
 
+function applyDocumentList(documents) {
+    const ids = new Set(documents.map(doc => doc.id));
+    const kept = new Set([...state.documentIds].filter(id => ids.has(id)));
+    if (state.documentIds.size && !kept.size) state.selectionRequired = true;
+    state.documentIds = kept;
+    state.documents = documents;
+    if (state.reader && !ids.has(state.reader.id)) closeReader();
+}
+
 async function loadDocuments() {
     const version = ++state.listVersion;
     if (!visibleScope()) {
@@ -248,20 +267,37 @@ async function loadDocuments() {
         return false;
     }
     state.loading = true;
-    renderLibrary();
+    renderLibrary(false);
+    let redraw = false;
     try {
-        const documents = await (await requests(endpoint('documents'))).json();
+        const tag = state.listTag;
+        const response = await requests(endpoint('documents'), {
+            headers: tag ? { 'If-None-Match': tag } : {}, allowNotModified: Boolean(tag)
+        });
+        if (response.status === 304) return version === state.listVersion && 'unchanged';
+        const documents = await response.json();
         if (version !== state.listVersion) return false;
-        state.documents = documents;
-        state.documentIds = new Set(documents.filter(doc => state.documentIds.has(doc.id)).map(doc => doc.id));
-        return true;
+        state.listTag = response.headers.get('ETag');
+        applyDocumentList(documents);
+        redraw = true;
+        return 'updated';
     } catch (error) {
-        if (version === state.listVersion) libraryMessage(error.message, true);
+        if (version === state.listVersion) {
+            if (state.scope === 'private' && [401, 403].includes(error.status)) {
+                applyDocumentList([]);
+                state.listTag = null;
+                state.selectionRequired = false;
+                state.uploadBatch = null;
+                clearTurns();
+                redraw = true;
+            }
+            libraryMessage(error.message, true);
+        }
         return false;
     } finally {
         if (version === state.listVersion) {
             state.loading = false;
-            renderLibrary();
+            renderLibrary(redraw);
         }
     }
 }
@@ -282,6 +318,8 @@ function clearTurns() {
 function selectWorkspace(scope) {
     if (state.scope === scope || state.writing) return;
     state.scope = scope;
+    state.listTag = null;
+    state.selectionRequired = false;
     state.documentIds.clear();
     state.documents = [];
     ui.question.value = '';
@@ -289,7 +327,8 @@ function selectWorkspace(scope) {
     clearTurns();
     const uploadSummary = scope === 'private' ? state.uploadBatch?.summary : null;
     libraryMessage(uploadSummary?.message ?? '', uploadSummary?.error ?? false);
-    loadDocuments();
+    renderLibrary();
+    void loadDocuments();
 }
 
 async function start() {
@@ -384,33 +423,33 @@ function addLookupPager(turn) {
     notice.setAttribute('role', 'status');
     nav.append(previous, label, next, reload, notice);
     turn.row.append(nav);
-    const pager = { nav, previous, next, reload, label, notice, index: 0, cursors: [null], nextCursor: null, invalid: false, busy: false };
+    const pager = { nav, previous, next, reload, label, notice, index: 0,
+        previousCursor: null, nextCursor: null, invalid: false, busy: false };
     turn.pager = pager;
-    previous.addEventListener('click', () => void loadLookupPage(turn, pager.index - 1));
-    next.addEventListener('click', () => void loadLookupPage(turn, pager.index + 1));
-    reload.addEventListener('click', () => void loadLookupPage(turn, 0));
+    previous.addEventListener('click', () => void loadLookupPage(turn, pager.index - 1, pager.previousCursor));
+    next.addEventListener('click', () => void loadLookupPage(turn, pager.index + 1, pager.nextCursor));
+    reload.addEventListener('click', () => void loadLookupPage(turn, 0, null));
 }
 
 function updateLookupPager(turn) {
     const pager = turn.pager;
     if (!pager) return;
-    pager.nav.hidden = pager.index === 0 && !pager.nextCursor && !pager.invalid;
+    pager.nav.hidden = !pager.previousCursor && !pager.nextCursor && !pager.invalid;
     pager.previous.hidden = pager.invalid;
     pager.next.hidden = pager.invalid;
     pager.label.hidden = pager.invalid;
     pager.reload.hidden = !pager.invalid;
-    pager.previous.disabled = pager.busy || pager.index === 0;
+    pager.previous.disabled = pager.busy || !pager.previousCursor;
     pager.next.disabled = pager.busy || !pager.nextCursor;
     pager.reload.disabled = pager.busy;
     pager.label.textContent = `第 ${pager.index + 1} 页`;
     turn.exportButton.textContent = pager.nav.hidden ? '导出本轮' : '导出本页';
 }
 
-async function loadLookupPage(turn, index) {
+async function loadLookupPage(turn, index, cursor) {
     const pager = turn.pager;
-    if (state.active || state.writing || state.scope !== turn.workspace || !turn.row.isConnected || index < 0) return;
-    const cursor = index > pager.index ? pager.nextCursor : pager.cursors[index];
-    if (index !== 0 && !cursor) return;
+    if (state.active || state.writing || state.loading || state.scope !== turn.workspace || !turn.row.isConnected || index < 0) return;
+    if (!cursor && (index !== 0 || !pager.invalid)) return;
     const run = { controller: new AbortController(), turn, pageRequest: true };
     state.active = run;
     pager.busy = true;
@@ -435,8 +474,7 @@ async function loadLookupPage(turn, index) {
         if (state.active !== run) return;
         if (!completion || !sources) throw new Error('连接提前结束，请重试。');
         pager.index = index;
-        pager.cursors[index] = cursor ?? null;
-        pager.cursors.length = index + 1;
+        pager.previousCursor = completion.previousCursor ?? null;
         pager.nextCursor = completion.nextCursor ?? null;
         pager.invalid = false;
         pager.notice.textContent = '';
@@ -452,6 +490,7 @@ async function loadLookupPage(turn, index) {
         if (error.status === 409) {
             if (state.sourceTurn === turn) closeReader();
             pager.invalid = true;
+            pager.previousCursor = null;
             pager.nextCursor = null;
             pager.notice.textContent = '';
             turn.sources = [];
@@ -813,7 +852,10 @@ function handleEvent(turn, event, data) {
                 break;
             }
             turn.cited = data.cited;
-            if (turn.pager) turn.pager.nextCursor = data.nextCursor ?? null;
+            if (turn.pager) {
+                turn.pager.previousCursor = data.previousCursor ?? null;
+                turn.pager.nextCursor = data.nextCursor ?? null;
+            }
             finishTurn(turn, data.outcome, turnLabel(turn, data.outcome, data.fallback));
             break;
         case 'failure':
@@ -876,7 +918,7 @@ async function writeDocument(work) {
     try {
         const result = await work();
         const refreshed = result.refresh === false || await loadDocuments();
-        libraryMessage(refreshed ? result.message : result.message + '列表刷新失败，请重新打开空间。', result.error || !refreshed);
+        libraryMessage(refreshed ? result.message : result.message + '列表刷新失败，请点击刷新重试。', result.error || !refreshed);
     } catch (error) {
         libraryMessage(error.message, true);
     } finally {
@@ -897,9 +939,10 @@ function confirmDelete(doc) {
         if (dialog.returnValue === 'delete') {
             void writeDocument(async () => {
                 await requests(endpoint(`documents/${doc.id}`), { method: 'DELETE', headers: csrfHeaders() });
-                state.documents = state.documents.filter(document => document.id !== doc.id);
-                state.documentIds.delete(doc.id);
+                state.listTag = null;
+                applyDocumentList(state.documents.filter(document => document.id !== doc.id));
                 clearTurns();
+                renderLibrary();
                 return { message: '文档已从知识库删除。' };
             });
         }
@@ -993,6 +1036,11 @@ ui.readerRetry.addEventListener('click', () => {
     if (reader?.retry) void loadReaderPage(reader, reader.retry.part, reader.retry.locate);
 });
 ui.filter.addEventListener('input', renderDocuments);
+ui.refreshLibrary.addEventListener('click', async () => {
+    if (ui.refreshLibrary.disabled) return;
+    const result = await loadDocuments();
+    if (result) libraryMessage(result === 'unchanged' ? '文档列表已是最新。' : '文档列表已刷新。');
+});
 byId('logout').addEventListener('click', async () => {
     if (state.uploadBatch?.running) state.uploadBatch.pauseRequested = true;
     try {

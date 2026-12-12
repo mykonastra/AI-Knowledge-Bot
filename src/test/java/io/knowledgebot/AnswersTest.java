@@ -139,13 +139,19 @@ class AnswersTest {
         var opening = events("巡检", documents, Mode.EXACT);
         String cursor = (String) ((Map<?, ?>) opening.getLast().data()).get("nextCursor");
         assertThat(cursor).matches(Answers.CURSOR_FORMAT);
+        assertThat(((Map<?, ?>) opening.getLast().data()).get("previousCursor")).isNull();
         var next = events("巡检", documents, Mode.EXACT, cursor);
         assertThat(next.get(1).data().toString()).contains("第五段");
         assertThat(((Map<?, ?>) next.getLast().data()).get("nextCursor")).isNull();
+        String previous = (String) ((Map<?, ?>) next.getLast().data()).get("previousCursor");
+        assertThat(previous).matches(Answers.CURSOR_FORMAT).startsWith("0.");
+        assertThat(events("巡检", documents, Mode.EXACT, previous).get(1).data().toString()).contains("第一段");
         assertThat(events("交接", documents, Mode.EXACT, cursor).getLast().data().toString()).contains("status=409");
         assertThat(events("巡检", List.of("other"), Mode.EXACT, cursor).getLast().data().toString()).contains("status=409");
         when(store.indexVersion("github-101")).thenReturn("revision-two");
         assertThat(events("巡检", documents, Mode.EXACT, cursor).getLast().data().toString()).contains("status=409");
+        assertThat(events("巡检", documents, Mode.EXACT, previous).getLast().data().toString()).contains("status=409");
+        verify(store, times(2)).findTextPage("github-101", documents, pattern, 0, 4);
         verify(store).findTextPage("github-101", documents, pattern, 4, 4);
         verifyNoInteractions(embeddings, chat);
     }
