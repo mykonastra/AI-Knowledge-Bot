@@ -5,6 +5,7 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.availability.ApplicationAvailability;
+import org.springframework.boot.availability.ReadinessState;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.context.annotation.Import;
@@ -59,6 +60,22 @@ class WorkspaceSecurityTest {
         mvc.perform(get("/api/workspaces/private/documents")).andExpect(status().isUnauthorized());
         mvc.perform(get("/api/session")).andExpect(status().isOk()).andExpect(jsonPath("$.csrfToken").isNotEmpty())
                 .andExpect(jsonPath("$.privateAccess").value(false));
+    }
+
+    @Test
+    void guestReadinessDependsOnApplicationAndIndex() throws Exception {
+        when(availability.getReadinessState()).thenReturn(ReadinessState.REFUSING_TRAFFIC);
+        mvc.perform(get("/readyz")).andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.indexReady").value(false));
+        verifyNoInteractions(chroma);
+
+        when(availability.getReadinessState()).thenReturn(ReadinessState.ACCEPTING_TRAFFIC);
+        when(chroma.healthy()).thenReturn(false, true);
+        mvc.perform(get("/readyz")).andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.indexReady").value(false));
+        mvc.perform(get("/readyz")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.indexReady").value(true));
+        verifyNoInteractions(library);
     }
 
     @Test

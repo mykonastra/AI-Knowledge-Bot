@@ -2,12 +2,16 @@ package io.knowledgebot;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.Semaphore;
 
+import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
@@ -17,7 +21,9 @@ import org.springframework.stereotype.Service;
 
 @Service
 final class DocumentLibrary implements ApplicationRunner {
+    private static final Logger log = LoggerFactory.getLogger(DocumentLibrary.class);
     private static final List<String> DEMO_FILES = List.of("版本发布规范.md", "生产故障分级.md", "回滚与恢复手册.md", "值班交接清单.md");
+    private static final Duration DEMO_RETRY_DELAY = Duration.ofSeconds(5);
     static final int DOCUMENT_LIMIT = 30;
     private static final int EMBEDDING_BATCH_SIZE = 16;
     private static final int READER_PAGE_SIZE = 12;
@@ -28,6 +34,8 @@ final class DocumentLibrary implements ApplicationRunner {
     private final KnowledgeSettings settings;
     // Keep quota checks and Chroma mutations serialized independently of model work.
     private final Semaphore writes = new Semaphore(1);
+    private volatile Thread demoIndexer;
+    private volatile boolean demoIndexed;
 
     DocumentLibrary(DocumentParser parser, ChromaStore store, EmbeddingModel embeddings, InferenceGate inference,
                     KnowledgeSettings settings) {
@@ -39,13 +47,58 @@ final class DocumentLibrary implements ApplicationRunner {
     }
 
     @Override
-    public void run(ApplicationArguments args) throws IOException {
+    public void run(ApplicationArguments args) {
         if (!settings.demoEnabled()) {
             return;
         }
-        for (String filename : DEMO_FILES) {
-            try (var stream = new ClassPathResource("demo/" + filename).getInputStream()) {
-                add("demo", filename, stream.readAllBytes());
+        var worker = Thread.ofVirtual().name("demo-index").unstarted(this::indexDemo);
+        demoIndexer = worker;
+        worker.start();
+    }
+
+    @PreDestroy
+    void stopDemoIndexer() {
+        Thread worker = demoIndexer;
+        demoIndexer = null;
+        if (worker != null) {
+            worker.interrupt();
+        }
+    }
+
+    boolean demoReady() {
+        return !settings.demoEnabled() || demoIndexed;
+    }
+
+    private void indexDemo() {
+        Thread worker = Thread.currentThread();
+        boolean retrying = false;
+        while (demoIndexer == worker) {
+            try {
+                for (String filename : DEMO_FILES) {
+                    if (demoIndexer != worker) {
+                        return;
+                    }
+                    try (var stream = new ClassPathResource("demo/" + filename).getInputStream()) {
+                        add("demo", filename, stream.readAllBytes());
+                    }
+                }
+                demoIndexed = true;
+                log.info("Bundled demo library is ready");
+                return;
+            } catch (IOException exception) {
+                log.error("Could not read the bundled demo library", exception);
+                return;
+            } catch (RuntimeException exception) {
+                if (!retrying && demoIndexer == worker) {
+                    log.warn("Demo indexing will retry ({})", exception.getClass().getSimpleName());
+                    retrying = true;
+                }
+            }
+            try {
+                Thread.sleep(DEMO_RETRY_DELAY);
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                return;
             }
         }
     }

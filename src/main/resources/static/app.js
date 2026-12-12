@@ -47,15 +47,20 @@ function setReachability(status, label) {
     ui.reachability.setAttribute('aria-label', label);
 }
 
-async function checkHealth() {
+async function checkHealth(waitingForDemo = false) {
     try {
         const response = await fetch('/healthz', { cache: 'no-store', signal: AbortSignal.timeout(8500) });
+        const { indexReady, modelsReady, demoReady } = await response.json();
         if (response.ok) {
             setReachability('up', '本地模型就绪');
-        } else if ((await response.json()).indexReady) {
-            setReachability('index', '索引就绪，模型暂不可用');
+        } else if (indexReady) {
+            setReachability('index', modelsReady ? '正在收录演示文档' : '索引就绪，模型暂不可用');
+            window.setTimeout(() => void checkHealth(demoReady === false), 8000);
         } else {
             setReachability('down', '服务未就绪');
+        }
+        if (waitingForDemo && demoReady && state.scope === 'demo') {
+            void loadDocuments();
         }
     } catch {
         setReachability('down', '服务未就绪');

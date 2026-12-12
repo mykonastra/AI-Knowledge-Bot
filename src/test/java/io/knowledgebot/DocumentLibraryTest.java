@@ -2,17 +2,22 @@ package io.knowledgebot;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.embedding.EmbeddingModel;
+import org.springframework.boot.DefaultApplicationArguments;
 import org.springframework.http.HttpStatus;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -20,6 +25,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -31,6 +37,36 @@ class DocumentLibraryTest {
     private final DocumentLibrary library = new DocumentLibrary(new DocumentParser(), store, embeddings, gate,
             new KnowledgeSettings(URI.create("http://localhost:8000"), false, 0.51,
                     URI.create("http://localhost:8080"), new KnowledgeSettings.OAuth(false, null, null, null)));
+
+    @Test
+    void startupReturnsWhileTheDemoIndexRetriesAProviderFailure() throws Exception {
+        var demo = new DocumentLibrary(new DocumentParser(), store, embeddings, gate,
+                new KnowledgeSettings(URI.create("http://localhost:8000"), true, 0.51,
+                        URI.create("http://localhost:8080"), new KnowledgeSettings.OAuth(false, null, null, null)));
+        var failedAttempt = new CountDownLatch(1);
+        var modelReady = new AtomicBoolean(false);
+        when(embeddings.embed(anyList())).thenAnswer(invocation -> {
+            if (!modelReady.get()) {
+                failedAttempt.countDown();
+                throw new IllegalStateException("embedding unavailable");
+            }
+            List<String> texts = invocation.getArgument(0);
+            return texts.stream().map(text -> new float[]{1f}).toList();
+        });
+
+        try {
+            demo.run(new DefaultApplicationArguments());
+            assertThat(failedAttempt.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(demo.demoReady()).isFalse();
+            verify(store, never()).upsert(anyString(), any(), anyList(), anyList());
+
+            modelReady.set(true);
+            await().atMost(Duration.ofSeconds(12)).until(demo::demoReady);
+            verify(store, times(4)).upsert(eq("demo"), any(), anyList(), anyList());
+        } finally {
+            demo.stopDemoIndexer();
+        }
+    }
 
     @Test
     void committedUploadIsReusableWhileTheModelIsBusy() {

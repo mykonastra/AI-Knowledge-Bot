@@ -31,11 +31,15 @@ docker compose -f compose.yml -f compose.production.yml up -d --build
 docker compose -f compose.yml -f compose.production.yml ps
 ```
 
-Caddy 在应用就绪后启动，并为已解析的域名自动申请证书。`chroma-data` 持久化索引与文本，`ollama-models` 保存模型。更换嵌入模型会启用新集合，需要向该集合重新导入私有文档。旧集合仍保留在原数据卷。 [Caddy 自动 HTTPS](https://caddyserver.com/docs/automatic-https)
+Caddy 在应用的索引探针 `/readyz` 返回 200 后启动，并为已解析的域名自动申请证书。Ollama 初始化独立运行。只要 Chroma 可达，仍可浏览和精确查找已收录的原文。`/healthz` 还会检查所需模型是否已拉取，以及启用演示时资料是否已收录。 [Docker Compose 启动顺序](https://docs.docker.com/compose/how-tos/startup-order/) · [Caddy 自动 HTTPS](https://caddyserver.com/docs/automatic-https)
+
+若模型准备任务报错，查看 `docker compose -f compose.yml -f compose.production.yml logs ollama-models`。Ollama 恢复后，可用 `docker compose -f compose.yml -f compose.production.yml up -d --no-deps ollama-models` 重试缺失模型的下载。启用演示时，应用会自动重试收录，无需重启。
+
+`chroma-data` 持久化索引与文本，`ollama-models` 保存模型。更换嵌入模型会启用新集合，需要向该集合重新导入私有文档。旧集合仍保留在原数据卷。
 
 ## 3. 验收
 
-从云主机之外打开 `https://你的域名/` 并获取 `https://你的域名/healthz`，确认 HTTPS 有效，健康接口返回 `status: up` 和 `indexReady: true`。登录后上传一份可公开用于验收的文档，提问并核对引用、测试资料不足的情况，再用退出登录的会话访问私有 API，预期返回 `401`。如启用演示，在有 Node.js 20+ 的外部机器可运行 `node check/smoke.mjs https://你的域名` 和 `node check/evaluate.mjs https://你的域名`，核对流式问答和固定样例。
+从云主机之外打开 `https://你的域名/` 并检查 `/readyz` 与 `/healthz`，确认 HTTPS 有效且两个端点均返回 200。登录后上传一份可公开用于验收的文档，提问并核对引用、测试资料不足的情况，再用退出登录的会话访问私有 API，预期返回 `401`。如启用演示，在有 Node.js 20+ 的外部机器可运行 `node check/smoke.mjs https://你的域名` 和 `node check/evaluate.mjs https://你的域名`，核对流式问答和固定样例。
 
 更新时拉取目标版本后重复 `up -d --build`。持久化数据卷会随更新保留。
 

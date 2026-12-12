@@ -63,7 +63,8 @@ class SecurityConfiguration {
                                            ObjectProvider<ClientRegistrationRepository> registration) throws Exception {
         http.authorizeHttpRequests(auth -> auth
                         .dispatcherTypeMatchers(DispatcherType.ASYNC, DispatcherType.ERROR).permitAll()
-                        .requestMatchers(HttpMethod.GET, "/", "/index.html", "/app.css", "/app.js", "/healthz", "/api/session").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/", "/index.html", "/app.css", "/app.js",
+                                "/readyz", "/healthz", "/api/session").permitAll()
                         .requestMatchers("/oauth2/authorization/github", "/login/oauth2/code/github").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/workspaces/demo/documents",
                                 "/api/workspaces/demo/documents/{id}/content").permitAll()

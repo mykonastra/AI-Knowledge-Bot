@@ -28,7 +28,7 @@
 
 ## 运行起来
 
-需要 Docker 与 Docker Compose v2。可先给 Docker 至少 4 GB 可用内存，并预留镜像及模型的磁盘空间。首次启动会下载约 1.6 GB 的模型，后续使用已有模型。可在另一个终端运行 `docker compose logs -f ollama-models` 查看进度。
+需要 Docker 与 Docker Compose 2.20 或更高版本。可先给 Docker 至少 4 GB 可用内存，并预留镜像及模型的磁盘空间。首次启动会下载约 1.6 GB 的模型，后续使用已有模型。可在另一个终端运行 `docker compose logs -f ollama-models` 查看进度。
 
 ```bash
 git clone https://github.com/mykonastra/AI-Knowledge-Bot.git
@@ -37,7 +37,7 @@ docker compose up -d --build
 docker compose ps
 ```
 
-待 `app` 显示 `healthy` 后打开本地工作台，点击内置示例问题。四份团队手册均为虚构资料。遇到端口冲突时，可以从 `.env.example` 复制一份 `.env` 并修改 `APP_PORT`。如同时启用 OAuth，也请同步调整 `KB_PUBLIC_ORIGIN` 和 GitHub 回调地址。 [打开本地工作台](http://localhost:8080)
+待 `app` 显示 `healthy` 后即可打开工作台并访问已有索引。首次运行时，四份虚构团队手册会在嵌入模型可用后自动收录，页面会更新文档列表。看到「本地模型就绪」后，可点击内置示例体验生成式问答。遇到端口冲突时，可以从 `.env.example` 复制一份 `.env` 并修改 `APP_PORT`。如同时启用 OAuth，也请同步调整 `KB_PUBLIC_ORIGIN` 和 GitHub 回调地址。 [打开本地工作台](http://localhost:8080)
 
 <details>
 <summary>查看接续 P1 故障主题的追问</summary>
@@ -234,11 +234,14 @@ v2.1.0 用同名旧版和新版规程复测归档。两个版本各命中 5 段�
 
 v2.2.0 在实际 Chroma 索引上模拟模型服务返回 503。带编号的问答返回了带引用的摘录，「仅搜原文」返回编号命中。测试还覆盖了未知编号的拒答、跨账号范围隔离和模型恢复后同一问题的正常生成。桌面和 390、320 像素浏览器验证了降级提示与发送操作。
 
+v2.3.0 在独立 Chroma 卷和本地 Caddy HTTPS 环境中验证了冷启动。模拟 Ollama 离线时，索引探针返回 200，完整健康接口返回 503。恢复实际模型后，无须重启应用即可收录四份演示文档，1440 和 320 像素浏览器中的列表自动更新。随后再次断开模型并重启应用，精确查找和带引用的原文摘录仍能读取已有索引。
+
 服务在启动 SSE 异步处理前写入安全响应头。每轮 8 个并发请求、共 1,040 个请求的本地复测中，修复前有 7 个响应头无法解析，修复后全部收到合法的 HTTP 响应。 [Spring Security HeaderWriterFilter](https://docs.spring.io/spring-security/site/docs/current/api/org/springframework/security/web/header/HeaderWriterFilter.html)
 
 | 接口 | 用途 |
 | --- | --- |
-| `GET /healthz` | 检查 Chroma、Ollama 和模型是否就绪，可用 `indexReady` 字段判断索引可用性 |
+| `GET /readyz` | 应用已接收请求且 Chroma 可达时返回 200。Docker 和网关用它判断索引服务是否就绪 |
+| `GET /healthz` | 分别报告 `indexReady`、`modelsReady` 和 `demoReady`。三项均为真时返回 200，关闭演示时 `demoReady` 为真 |
 | `GET /api/session` | 获取空间、登录状态和 CSRF 信息 |
 | `GET /api/workspaces/{demo\|private}/documents` | 列出当前空间的文档，客户端可用响应的 `ETag` 发送 `If-None-Match` |
 | `GET /api/workspaces/{demo\|private}/documents/{id}/content` | 传入 `?part=55` 读取该片段所在页，省略 `part` 返回完整索引段落 |

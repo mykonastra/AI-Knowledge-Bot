@@ -27,6 +27,7 @@ jobs:
           node --check check/lookup-load.mjs
           node --check check/evaluate.mjs
           bash -n deploy/backup.sh
+          bash -n deploy/healthcheck.sh
       - run: |
           docker compose config --quiet
           KB_DOMAIN=knowledge.example.com docker compose -f compose.yml -f compose.production.yml config --quiet

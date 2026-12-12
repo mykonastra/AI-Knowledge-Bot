@@ -191,12 +191,26 @@ final class KnowledgeController {
                 .body(answers.stream(workspace, request));
     }
 
+    @GetMapping("/readyz")
+    ResponseEntity<Map<String, Object>> readiness() {
+        boolean ready = indexReady();
+        return ResponseEntity.status(ready ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE)
+                .body(Map.of("status", ready ? "up" : "unavailable", "indexReady", ready));
+    }
+
     @GetMapping("/healthz")
     ResponseEntity<Map<String, Object>> health() {
-        boolean indexReady = availability.getReadinessState() == ReadinessState.ACCEPTING_TRAFFIC && indexAvailable();
-        boolean ready = indexReady && modelsAvailable();
+        boolean indexReady = indexReady();
+        boolean modelsReady = indexReady && modelsAvailable();
+        boolean demoReady = library.demoReady();
+        boolean ready = indexReady && modelsReady && demoReady;
         return ResponseEntity.status(ready ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE)
-                .body(Map.of("status", ready ? "up" : "unavailable", "indexReady", indexReady));
+                .body(Map.of("status", ready ? "up" : "unavailable", "indexReady", indexReady,
+                        "modelsReady", modelsReady, "demoReady", demoReady));
+    }
+
+    private boolean indexReady() {
+        return availability.getReadinessState() == ReadinessState.ACCEPTING_TRAFFIC && indexAvailable();
     }
 
     private boolean indexAvailable() {

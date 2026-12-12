@@ -6,8 +6,12 @@ const request = (path, options) => fetch(new URL(path, base), {
     ...options
 });
 
+const readiness = await request('/readyz');
+assert.equal(readiness.status, 200);
+assert.equal((await readiness.json()).indexReady, true);
 const health = await request('/healthz');
 assert.equal(health.status, 200);
+assert.deepEqual(await health.json(), { status: 'up', indexReady: true, modelsReady: true, demoReady: true });
 const sessionResponse = await request('/api/session');
 assert.equal(sessionResponse.status, 200);
 const session = await sessionResponse.json();
