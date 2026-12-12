@@ -88,6 +88,8 @@ label.document-select { cursor: pointer; }
 .document-preview:hover { color: var(--blue); background: var(--blue-wash); }
 .upload-errors { margin: 6px 8px; padding-left: 18px; font-size: 12px; color: var(--red); overflow-wrap: anywhere; }
 .upload-errors:empty { display: none; }
+.upload-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 8px 0; }
+.upload-actions .button { color: var(--blue); }
 
 .chat { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; background: var(--paper); min-width: 0; min-height: 0; }
 .chat-heading { padding: 11px clamp(18px, 3vw, 44px); min-height: 55px; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; align-items: center; gap: 12px; }

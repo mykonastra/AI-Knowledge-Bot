@@ -1,5 +1,6 @@
 package io.knowledgebot;
 
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Semaphore;
 import java.util.function.Supplier;
 
@@ -16,6 +17,23 @@ final class InferenceGate {
 
     <T> T run(Supplier<T> job) {
         return runWithPermit(modelSlot, MODEL_BUSY, job);
+    }
+
+    <T> CompletableFuture<T> submit(Supplier<T> job) {
+        Semaphore slot = acquire(modelSlot, MODEL_BUSY);
+        try {
+            // Reserve the slot before starting the worker so unrelated jobs still fail fast.
+            return CompletableFuture.supplyAsync(() -> {
+                try {
+                    return job.get();
+                } finally {
+                    slot.release();
+                }
+            }, Thread::startVirtualThread);
+        } catch (RuntimeException | Error exception) {
+            slot.release();
+            throw exception;
+        }
     }
 
     <T> T lookup(Supplier<T> job) {

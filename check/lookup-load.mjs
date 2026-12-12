@@ -5,9 +5,11 @@ const origin = new URL(process.argv[2] ?? 'http://127.0.0.1:8080');
 const batches = Number(process.argv[3] ?? 40);
 const width = Number(process.argv[4] ?? 8);
 const mode = process.argv[5] ?? 'search';
+const cache = process.argv[6] ?? 'warm';
 assert.ok(Number.isInteger(batches) && batches >= 1 && batches <= 200);
 assert.ok(Number.isInteger(width) && width >= 2 && width <= 16);
 assert.ok(['search', 'exact'].includes(mode));
+assert.ok(cache === 'warm' || (cache === 'cold' && mode === 'search'), '冷缓存测量使用 search 模式。');
 
 const sessionResponse = await fetch(new URL('/api/session', origin), { signal: AbortSignal.timeout(10_000) });
 assert.equal(sessionResponse.status, 200);
@@ -20,10 +22,10 @@ const headers = {
 };
 const question = mode === 'exact' ? 'p1' : 'P1 故障需要在多久内确认，多久同步一次进展？';
 
-async function lookup() {
+async function lookup(query) {
     const start = performance.now();
     const response = await fetch(new URL('/api/workspaces/demo/ask', origin), {
-        method: 'POST', headers, body: JSON.stringify({ question, mode }),
+        method: 'POST', headers, body: JSON.stringify({ question: query, mode }),
         signal: AbortSignal.timeout(120_000),
     });
     assert.equal(response.status, 200);
@@ -40,12 +42,14 @@ async function lookup() {
     return null;
 }
 
-assert.notEqual(await lookup(), null, '预热请求应返回原文');
+assert.notEqual(await lookup(question), null, '预热请求应返回原文');
+const series = Date.now();
 const start = performance.now();
 const latencies = [];
 let busy = 0;
 for (let batch = 0; batch < batches; batch++) {
-    const results = await Promise.all(Array.from({ length: width }, lookup));
+    const query = cache === 'cold' ? question + '（检索批次 ' + series + '－' + (batch + 1) + '）' : question;
+    const results = await Promise.all(Array.from({ length: width }, () => lookup(query)));
     for (const latency of results) {
         if (latency === null) busy++;
         else latencies.push(latency);
@@ -56,6 +60,6 @@ latencies.sort((a, b) => a - b);
 assert.ok(latencies.length > 0);
 const percentile = fraction => Math.round(latencies[Math.ceil(latencies.length * fraction) - 1]);
 console.log(JSON.stringify({
-    mode, batches, width, completed: latencies.length, busy, elapsedMs,
+    mode, cache, batches, width, completed: latencies.length, busy, elapsedMs,
     p50Ms: percentile(0.5), p95Ms: percentile(0.95),
 }));

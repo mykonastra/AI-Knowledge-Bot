@@ -8,13 +8,14 @@ const ui = {
     list: byId('document-list'), file: byId('file'), count: byId('document-count'),
     upload: byId('upload'), libraryStatus: byId('library-status'), reachability: byId('reachability'),
     filter: byId('document-filter'), uploadErrors: byId('upload-errors'),
+    uploadActions: byId('upload-actions'), resumeUploads: byId('resume-uploads'), pauseUploads: byId('pause-uploads'),
     references: byId('reference-panel'), reader: byId('document-reader'),
     readerTitle: byId('reader-title'), readerStatus: byId('reader-status'), readerParts: byId('reader-parts'),
     readerNav: byId('reader-nav'), readerPrevious: byId('reader-previous'), readerNext: byId('reader-next')
 };
 const state = {
     session: null, scope: null, documentIds: new Set(), documents: [], turns: [], active: null,
-    sourceTurn: null, reader: null, loading: false, writing: false, listVersion: 0, previousQuestions: []
+    sourceTurn: null, reader: null, loading: false, writing: false, listVersion: 0, previousQuestions: [], uploadBatch: null
 };
 
 function create(tag, className, text) {
@@ -78,6 +79,25 @@ function visibleScope() {
     return state.scope === 'demo' || (state.scope === 'private' && state.session?.privateAccess);
 }
 
+function canWriteDocument() {
+    return state.scope === 'private' && state.session?.privateAccess && !state.writing && !state.loading && !state.active;
+}
+
+function updateUploadControls() {
+    const batch = state.scope === 'private' && state.session?.privateAccess ? state.uploadBatch : null;
+    ui.resumeUploads.hidden = !batch || batch.running || !batch.items.some(item => item.file);
+    ui.resumeUploads.disabled = !canWriteDocument();
+    ui.pauseUploads.hidden = !batch?.running || batch.remaining === 0;
+    ui.pauseUploads.disabled = !!batch?.pauseRequested;
+    ui.uploadActions.hidden = ui.resumeUploads.hidden && ui.pauseUploads.hidden;
+}
+
+function renderUploadErrors() {
+    const entries = state.scope === 'private' && state.session?.privateAccess ? state.uploadBatch?.items ?? [] : [];
+    ui.uploadErrors.replaceChildren(...entries.filter(item => item.status === 'failed')
+        .map(item => create('li', null, `${item.name}（${item.error}）`)));
+}
+
 function updateComposer() {
     const ready = visibleScope() && state.documents.length > 0 && !state.loading && !state.writing;
     const mode = ui.mode.value;
@@ -100,7 +120,8 @@ function updateComposer() {
     byId('model').classList.toggle('mode-hidden', searching);
     byId('character-count').textContent = `${ui.question.value.length} / 500`;
     byId('reset-chat').disabled = state.turns.length === 0;
-    ui.upload.disabled = state.writing || state.loading || !!state.active;
+    ui.upload.disabled = !canWriteDocument();
+    updateUploadControls();
 }
 
 function setFollowup(previousQuestions) {
@@ -151,6 +172,7 @@ function renderLibrary() {
     ui.filter.hidden = state.documents.length < 2;
     byId('document-scope-hint').hidden = state.documents.length < 2;
     renderDocuments();
+    renderUploadErrors();
     updateComposer();
 }
 
@@ -262,9 +284,9 @@ function selectWorkspace(scope) {
     state.documents = [];
     ui.question.value = '';
     ui.filter.value = '';
-    ui.uploadErrors.replaceChildren();
     clearTurns();
-    libraryMessage('');
+    const uploadSummary = scope === 'private' ? state.uploadBatch?.summary : null;
+    libraryMessage(uploadSummary?.message ?? '', uploadSummary?.error ?? false);
     loadDocuments();
 }
 
@@ -802,13 +824,12 @@ async function ask(question) {
 }
 
 async function writeDocument(work) {
-    if (state.writing || state.scope !== 'private' || !state.session?.privateAccess) return;
+    if (!canWriteDocument()) return;
     state.writing = true;
-    ui.uploadErrors.replaceChildren();
     updateComposer();
     try {
         const result = await work();
-        const refreshed = await loadDocuments();
+        const refreshed = result.refresh === false || await loadDocuments();
         libraryMessage(refreshed ? result.message : result.message + '列表刷新失败，请重新打开空间。', result.error || !refreshed);
     } catch (error) {
         libraryMessage(error.message, true);
@@ -840,34 +861,62 @@ function confirmDelete(doc) {
     dialog.showModal();
 }
 
-async function uploadFiles(files) {
+async function runUploadBatch(batch) {
     await writeDocument(async () => {
-        let indexed = 0;
-        let skipped = 0;
+        const queue = batch.items.filter(item => item.file);
+        batch.running = true;
+        batch.pauseRequested = false;
         let sessionExpired = false;
-        for (const [index, file] of files.entries()) {
-            libraryMessage(`正在处理第 ${index + 1} / ${files.length} 份文档…`);
-            try {
-                if (file.size > 6 * 1024 * 1024) throw new Error('单份文档最多 6 MB。');
-                const form = new FormData();
-                form.append('file', file);
-                await requests(endpoint('documents'), { method: 'POST', headers: csrfHeaders(), body: form });
-                indexed++;
-            } catch (error) {
-                ui.uploadErrors.append(create('li', null, `${file.name}（${error.message}）`));
-                if (error.status === 401 || error.status === 403) {
-                    sessionExpired = true;
-                    skipped = files.length - index - 1;
-                    break;
+        try {
+            for (const [index, item] of queue.entries()) {
+                if (batch.pauseRequested) break;
+                batch.remaining = queue.length - index - 1;
+                updateUploadControls();
+                libraryMessage(`正在处理第 ${index + 1} / ${queue.length} 份文档…`);
+                try {
+                    if (item.file.size > 6 * 1024 * 1024) {
+                        throw Object.assign(new Error('单份文档最多 6 MB。'), { status: 413 });
+                    }
+                    const form = new FormData();
+                    form.append('file', item.file);
+                    await requests(endpoint('documents'), { method: 'POST', headers: csrfHeaders(), body: form });
+                    item.status = 'indexed';
+                    item.error = null;
+                    item.file = null;
+                } catch (error) {
+                    item.status = 'failed';
+                    item.error = error.status ? error.message : '网络连接中断，可重试此文件。';
+                    if (error.status === 401 || error.status === 403) {
+                        sessionExpired = true;
+                        for (const entry of batch.items) entry.file = null;
+                        break;
+                    }
+                    if (!retryableUpload(error.status)) item.file = null;
+                } finally {
+                    renderUploadErrors();
                 }
             }
+        } finally {
+            batch.running = false;
+            batch.remaining = 0;
+            updateUploadControls();
         }
-        const failures = files.length - indexed - skipped;
+        const indexed = batch.items.filter(item => item.status === 'indexed').length;
+        const failures = batch.items.filter(item => item.status === 'failed').length;
+        const pending = batch.items.length - indexed - failures;
         const counts = [`已收录 ${indexed} 份`];
         if (failures) counts.push(`失败 ${failures} 份`);
-        if (skipped) counts.push(`未处理 ${skipped} 份`);
-        return { message: counts.join('，') + (sessionExpired ? '。请重新登录后继续。' : '。'), error: failures > 0 };
+        if (pending) counts.push(`未处理 ${pending} 份`);
+        const action = sessionExpired ? '请重新登录后选取未收录文件。' : batch.pauseRequested && pending ? '已暂停。' : '';
+        batch.summary = {
+            message: counts.join('，') + '。' + action, error: failures > 0, refresh: !sessionExpired
+        };
+        return batch.summary;
     });
+}
+
+function retryableUpload(status) {
+    return !status || status === 408 || status === 409 || status === 429 || status >= 500;
 }
 
 byId('demo-tab').addEventListener('click', () => selectWorkspace('demo'));
@@ -889,6 +938,7 @@ ui.readerNext.addEventListener('click', () => {
 });
 ui.filter.addEventListener('input', renderDocuments);
 byId('logout').addEventListener('click', async () => {
+    if (state.uploadBatch?.running) state.uploadBatch.pauseRequested = true;
     try {
         await requests('/logout', { method: 'POST', headers: csrfHeaders() });
         location.replace('/');
@@ -906,7 +956,27 @@ ui.file.addEventListener('change', () => {
         libraryMessage('一次最多选择 30 份文档。', true);
         return;
     }
-    void uploadFiles(files);
+    if (!canWriteDocument()) {
+        libraryMessage('请等当前操作结束后再选取文件。', true);
+        return;
+    }
+    const batch = {
+        items: files.map(file => ({ name: file.name, file, status: 'pending', error: null })),
+        running: false, remaining: 0, pauseRequested: false, summary: null
+    };
+    state.uploadBatch = batch;
+    renderUploadErrors();
+    void runUploadBatch(batch);
+});
+ui.resumeUploads.addEventListener('click', () => {
+    if (state.uploadBatch) void runUploadBatch(state.uploadBatch);
+});
+ui.pauseUploads.addEventListener('click', () => {
+    const batch = state.uploadBatch;
+    if (!batch?.running || batch.remaining === 0) return;
+    batch.pauseRequested = true;
+    libraryMessage('当前文件处理完成后将暂停。');
+    updateUploadControls();
 });
 ui.stop.addEventListener('click', () => state.active?.controller.abort());
 ui.mode.addEventListener('change', () => {

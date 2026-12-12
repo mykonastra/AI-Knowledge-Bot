@@ -101,7 +101,20 @@ flowchart LR
 
 1. 在 [GitHub 的 Developer settings](https://github.com/settings/developers) 新建 OAuth App。本机的主页为 `http://localhost:8080`，回调为 `http://localhost:8080/login/oauth2/code/github`。
 2. 从 `.env.example` 创建 `.env`，设置 `KB_OAUTH_ENABLED=true`、`GITHUB_OAUTH_CLIENT_ID` 和 `GITHUB_OAUTH_CLIENT_SECRET`，并在 `KB_ALLOWED_GITHUB_IDS` 填入逗号分隔的 GitHub 数字 ID。可在浏览器访问 `https://api.github.com/users/USERNAME`，将 `USERNAME` 替换为实际用户名后查看 `id`。
-3. 执行 `docker compose up -d`，用获准账号登录并进入 **私有空间**。支持批量选择 UTF-8 `.md`、`.txt` 和含文本层的 `.pdf`。每份最多 6 MB，每空间最多 30 份。失败文件会单独列出，已收录的文件可以继续提问。扫描 PDF 需先做文字识别。
+3. 执行 `docker compose up -d`，用获准账号登录并进入 **私有空间**。支持批量选择 UTF-8 `.md`、`.txt` 和含文本层的 `.pdf`。一次最多选 30 份，每份最多 6 MB，每空间最多收录 30 份。扫描 PDF 需先做文字识别。
+
+上传中可点 **暂停后续**，等当前文件处理完再暂停。**继续与重试** 只提交未处理或暂时失败的文件。遇到格式或大小错误，按文件提示修正后重新选择。同一空间重传同名且内容相同的文件会复用已有索引，模型忙时也可以取回这条收录记录。
+
+队列保留在当前页面，切换知识空间后可返回继续。刷新页面或重新选择一批文件会清除旧队列。会话过期后请重新登录并选择未收录的文件。
+
+<details>
+<summary>查看批量上传的错误提示和重试按钮</summary>
+
+![私有空间列出模拟的临时索引错误与文本编码错误，并显示继续与重试按钮](docs/images/upload-retry.png)
+
+截图来自本地浏览器测试。示例注入了临时索引错误和文本编码错误。
+
+</details>
 
 ## 性能
 
@@ -120,7 +133,16 @@ flowchart LR
 | v1.3.0 精确查找 | 320 / 320 | 0 | 15 毫秒 |
 | v1.4.0 精确查找 | 320 / 320 | 0 | 24 毫秒 |
 
-完整问答另有模型生成开销。语义检索的缓存未命中时会计算问题向量，推理槽繁忙时可重试。
+v1.6.0 将同一空间内并发到达、检索文本完全相同的冷缓存请求合并为一次向量计算。每个请求仍按自己的文档范围查询 Chroma。取消单个请求会停止该请求的等待，其他请求可继续复用正在计算的向量。 [Java 21 CompletableFuture](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CompletableFuture.html)
+
+在同一台机器上预热模型，再跑 20 批、每批 8 个相同的语义检索请求。每批换一个此前未查询的问题。P95 只统计成功请求，两版的成功样本数量不同。
+
+| 版本 | 成功完成 | 繁忙提示 | 成功请求 P95 |
+| --- | ---: | ---: | ---: |
+| v1.5.0 | 20 / 160 | 140 | 226 毫秒 |
+| v1.6.0 | 160 / 160 | 0 | 290 毫秒 |
+
+完整问答另有模型生成开销。不同问题需要各自计算向量，推理槽繁忙时可重试。
 
 ## 验证
 
@@ -132,11 +154,14 @@ node check/benchmark.mjs http://localhost:8080 4 verified
 node check/benchmark.mjs http://localhost:8080 4 search
 node check/lookup-load.mjs http://localhost:8080 40 8 search
 node check/lookup-load.mjs http://localhost:8080 40 8 exact
+node check/lookup-load.mjs http://localhost:8080 20 8 search cold
 ```
 
-Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、多文档过滤、追问范围、校验后输出、精确匹配、翻页游标、按段读取、文档解析、缓存隔离、SSE 分片、拒答、引用校验和存储重连。Node.js 20+ 的验收脚本需启动完整服务。冒烟测试会在真实索引核对引用定位、未知编号拒答、字面查找及承接 P1 主题的追问。
+Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、多文档过滤、追问范围、校验后输出、精确匹配、翻页游标、按段读取、文档解析、并发向量计算与缓存隔离、索引失败重试、SSE 分片、拒答、引用校验和存储重连。Node.js 20+ 的验收脚本需启动完整服务。冒烟测试会在真实索引核对引用定位、未知编号拒答、字面查找及承接 P1 主题的追问。
 
 在 72 段的巡检样例中，测试逐页读取了全部命中，并验证了删除后的旧游标拒绝、两账号之间的隔离及浏览器翻页。文档栏、问答区和阅读器分别在桌面和 390、320 像素的窄屏下验证。
+
+本地浏览器测试验证了上传暂停、继续、临时错误重试和会话过期后终止队列。使用模拟 OAuth 身份服务和实际 Chroma、Ollama，验证了模型忙时同一账号可重传已收录的文档，以及另一账号无法复用该索引。
 
 服务在启动 SSE 异步处理前写入安全响应头。每轮 8 个并发请求、共 1,040 个请求的本地复测中，修复前有 7 个响应头无法解析，修复后全部收到合法的 HTTP 响应。 [Spring Security HeaderWriterFilter](https://docs.spring.io/spring-security/site/docs/current/api/org/springframework/security/web/header/HeaderWriterFilter.html)
 
@@ -146,7 +171,7 @@ Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、多文档过滤、追问范围
 | `GET /api/session` | 获取空间、登录状态和 CSRF 信息 |
 | `GET /api/workspaces/{demo\|private}/documents` | 列出当前空间的文档 |
 | `GET /api/workspaces/{demo\|private}/documents/{id}/content` | 传入 `?part=55` 读取该片段所在页，省略 `part` 返回完整索引段落 |
-| `POST /api/workspaces/private/documents` | 上传文档，multipart 字段为 `file` |
+| `POST /api/workspaces/private/documents` | 上传文档，multipart 字段为 `file`。同一空间重传同名同内容文件时返回已收录记录 |
 | `DELETE /api/workspaces/private/documents/{id}` | 删除当前账号的文档索引 |
 | `POST /api/workspaces/{demo\|private}/ask` | 接收问题、文档范围与查询方式，返回 SSE |
 

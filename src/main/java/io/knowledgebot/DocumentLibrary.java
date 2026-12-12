@@ -68,30 +68,40 @@ final class DocumentLibrary implements ApplicationRunner {
         String title = parser.title(originalName);
         String identity = workspace + "\n" + title + "\n" + ChromaStore.sha256(bytes);
         String docId = ChromaStore.sha256(identity.getBytes(StandardCharsets.UTF_8));
-        return inference.run(() -> {
-            var existing = store.documents(workspace, docId, 1);
-            if (!existing.isEmpty()) {
-                return existing.getFirst();
+        try {
+            return inference.run(() -> index(workspace, title, bytes, docId));
+        } catch (ApiProblem exception) {
+            if (exception.status() != HttpStatus.TOO_MANY_REQUESTS) {
+                throw exception;
             }
-            if (store.documents(workspace, null, DOCUMENT_LIMIT).size() == DOCUMENT_LIMIT) {
-                throw new ApiProblem(HttpStatus.CONFLICT, "此空间最多收录 30 份文档，请先删除不再使用的文档。");
+            // A retry after a lost acknowledgement can reuse a committed index without starting another model job.
+            return store.documents(workspace, docId, 1).stream().findFirst().orElseThrow(() -> exception);
+        }
+    }
+
+    private ChromaStore.IndexedDocument index(String workspace, String title, byte[] bytes, String docId) {
+        var existing = store.documents(workspace, docId, 1);
+        if (!existing.isEmpty()) {
+            return existing.getFirst();
+        }
+        if (store.documents(workspace, null, DOCUMENT_LIMIT).size() == DOCUMENT_LIMIT) {
+            throw new ApiProblem(HttpStatus.CONFLICT, "此空间最多收录 30 份文档，请先删除不再使用的文档。");
+        }
+        var passages = parser.parse(title, bytes);
+        var vectors = new ArrayList<float[]>(passages.size());
+        for (int start = 0; start < passages.size(); start += EMBEDDING_BATCH_SIZE) {
+            List<String> texts = passages.subList(start, Math.min(start + EMBEDDING_BATCH_SIZE, passages.size())).stream()
+                    .map(passage -> title + "\n" + passage.section() + "\n" + passage.text()).toList();
+            var batch = embeddings.embed(texts);
+            if (batch.size() != texts.size() || batch.stream().anyMatch(vector -> vector == null || vector.length == 0)) {
+                throw new IllegalStateException("Embedding model returned an incomplete batch");
             }
-            var passages = parser.parse(title, bytes);
-            var vectors = new ArrayList<float[]>(passages.size());
-            for (int start = 0; start < passages.size(); start += EMBEDDING_BATCH_SIZE) {
-                List<String> texts = passages.subList(start, Math.min(start + EMBEDDING_BATCH_SIZE, passages.size())).stream()
-                        .map(passage -> title + "\n" + passage.section() + "\n" + passage.text()).toList();
-                var batch = embeddings.embed(texts);
-                if (batch.size() != texts.size() || batch.stream().anyMatch(vector -> vector == null || vector.length == 0)) {
-                    throw new IllegalStateException("Embedding model returned an incomplete batch");
-                }
-                vectors.addAll(batch);
-            }
-            var document = new ChromaStore.IndexedDocument(docId, title, passages.size(), bytes.length, Instant.now().toString());
-            // Compute every embedding before the single upsert, so indexing failures leave no partial document.
-            store.upsert(workspace, document, passages, vectors);
-            return document;
-        });
+            vectors.addAll(batch);
+        }
+        var document = new ChromaStore.IndexedDocument(docId, title, passages.size(), bytes.length, Instant.now().toString());
+        // Compute every embedding before the single upsert, so indexing failures leave no partial document.
+        store.upsert(workspace, document, passages, vectors);
+        return document;
     }
 
     void remove(String workspace, String docId) {
