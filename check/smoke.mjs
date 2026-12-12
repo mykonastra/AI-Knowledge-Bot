@@ -49,20 +49,26 @@ assert.equal((await ask('P1 需要多久确认？', null, false)).status, 403);
 
 const p1 = await events(await ask('P1 故障需要在多久内确认，多久同步一次进展？', null));
 const p1Tokens = p1.filter(event => event.name === 'token');
-const p1Text = p1Tokens.map(event => event.data.text).join('');
+const p1Text = p1.findLast(event => event.name === 'replace')?.data.text ?? p1Tokens.map(event => event.data.text).join('');
 assert.ok(p1Tokens.length > 1, '应收到多个 token 事件。');
 assert.match(p1Text, /10\s*分钟/);
-assert.match(p1Text, /30\s*分钟/);
-assert.equal(p1.at(-1).data.outcome, 'answered');
+assert.match(p1Text, /(?:每(?:隔)?|间隔(?:为|是)?)[\s：:]*30\s*分钟/);
+assert.ok(['answered', 'excerpt'].includes(p1.at(-1).data.outcome), JSON.stringify(p1.at(-1).data));
 assert.ok(p1.at(-1).data.cited.some(number =>
-    p1.find(event => event.name === 'sources').data.some(source => source.number === number && source.title === '生产故障分级.md')));
+    p1.find(event => event.name === 'sources').data.some(source => source.number === number
+        && source.title === '生产故障分级.md' && source.section === 'P1 故障响应')));
 console.log(`通用检索与引用通过（${p1Tokens.length} 个 token 事件）`);
 
 const scoped = await events(await ask('常规生产发布窗口是什么时候？', release.id));
 const scopedSources = scoped.find(event => event.name === 'sources').data;
 assert.ok(scopedSources.length > 0 && scopedSources.every(source => source.documentId === release.id));
 assert.equal(scoped.at(-1).data.outcome, 'answered');
-assert.match(scoped.filter(event => event.name === 'token').map(event => event.data.text).join(''), /14:00/);
+const releaseText = scoped.findLast(event => event.name === 'replace')?.data.text
+    ?? scoped.filter(event => event.name === 'token').map(event => event.data.text).join('');
+assert.match(releaseText, /(?:周|星期)二/);
+assert.match(releaseText, /(?:周|星期)四/);
+assert.match(releaseText, /14[:：]00/);
+assert.match(releaseText, /16[:：]00/);
 console.log('指定文档检索与发布窗口回答通过');
 
 const unrelated = await events(await ask('土星环的主要化学成分是什么？', null));

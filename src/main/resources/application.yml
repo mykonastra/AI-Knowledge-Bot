@@ -45,9 +45,11 @@ spring:
       chat:
         options:
           model: ${OLLAMA_CHAT_MODEL:qwen2.5:1.5b}
-          temperature: 0.1
+          temperature: 0.0
+          seed: 42
           num-ctx: 4096
-          num-predict: 460
+          num-predict: 240
+          num-thread: 4
           keep-alive: 1m
       embedding:
         options:

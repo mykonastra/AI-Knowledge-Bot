@@ -120,7 +120,7 @@ h1, h2, p { margin: 0; }
 .answer-header { display: flex; align-items: center; gap: 9px; margin-bottom: 12px; }
 .answer-mark { display: inline-grid; place-items: center; width: 25px; height: 25px; border-radius: 7px; background: var(--blue); color: #fff; font-weight: 700; font-size: 12px; }
 .answer-status { font-size: 11px; color: var(--muted); background: var(--canvas); border-radius: 5px; padding: 2px 6px; }
-.answer-status[data-outcome="answered"] { color: var(--green); background: #eaf6ee; }
+.answer-status:is([data-outcome="answered"], [data-outcome="excerpt"]) { color: var(--green); background: #eaf6ee; }
 .answer-status[data-outcome="failure"] { color: var(--red); background: #f9e7e7; }
 .answer-content { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 63ch; line-height: 1.9; font-size: 15px; outline: none; }
 .answer-content:empty::before { content: "正在检索文档…"; color: var(--muted); }

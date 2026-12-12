@@ -41,16 +41,22 @@ class AnswersTest {
     @Test
     void streamsTokensAndReturnsCitedSources() {
         retrievedMatch(0.25);
-        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply("工作日 17:30"), reply(" 交班。[1]")));
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.concat(Flux.just(
+                reply("{\"answer\":\"工作日 17:30\\u"),
+                reply("0020交班。\",\"citations\":[1]}")), Flux.never()));
         var events = events();
-        assertThat(events).extracting(ServerSentEvent::event).containsExactly("status", "sources", "status", "token", "token", "done");
+        assertThat(events).extracting(ServerSentEvent::event)
+                .containsExactly("status", "sources", "status", "token", "token", "replace", "done");
+        assertThat(events.get(3).data().toString()).contains("工作日 17:30");
+        assertThat(events.get(4).data().toString()).contains("text= 交班。");
+        assertThat(events.get(5).data().toString()).contains("工作日 17:30 交班。[1]");
         assertThat(events.getLast().data().toString()).contains("outcome=answered", "cited=[1]");
     }
 
     @Test
     void rejectsInventedCitationNumbers() {
         retrievedMatch(0.25);
-        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply("工作日 17:30 交班。[2]")));
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply("{\"answer\":\"工作日 17:30 交班。\",\"citations\":[2]}")));
         var events = events();
         assertThat(events.get(events.size() - 2).event()).isEqualTo("replace");
         assertThat(events.getLast().data().toString()).contains("outcome=unverified");
@@ -64,11 +70,39 @@ class AnswersTest {
         assertThat(gate.run(() -> "afterwards")).isEqualTo("afterwards");
     }
 
+    @Test
+    void prefersTheExactIncidentLevelWithinOneManual() {
+        when(store.documents("github-101", null, 1))
+                .thenReturn(List.of(new ChromaStore.IndexedDocument("manual", "手册", 2, 20, "")));
+        when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
+        when(store.query(eq("github-101"), eq(null), any(float[].class), eq(4))).thenReturn(List.of(
+                new ChromaStore.Match("manual", "手册", "P1 故障", 0, 1, "十分钟内确认。", 0.25),
+                new ChromaStore.Match("manual", "手册", "P10 故障", 0, 2, "当日确认。", 0.28)));
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply("{\"answer\":\"十分钟内确认。\",\"citations\":[1]}")));
+        var events = answers.stream("github-101", "P1 故障需要何时确认？", null)
+                .collectList().block(Duration.ofSeconds(5));
+        assertThat(events.get(1).data().toString()).contains("P1 故障").doesNotContain("P10 故障");
+    }
+
+    @Test
+    void preservesRecurringIntervalsByUsingTheOriginalExcerpt() {
+        retrievedMatch(0.25, "告警发出后 10 分钟内确认。每 30 分钟同步一次进展。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"10分钟内确认，30分钟后同步一次进展。\",\"citations\":[1]}")));
+        var events = events();
+        assertThat(events.get(events.size() - 2).data().toString()).contains("每 30 分钟同步一次进展。[1]");
+        assertThat(events.getLast().data().toString()).contains("outcome=excerpt");
+    }
+
     private void retrievedMatch(double distance) {
+        retrievedMatch(distance, "工作日 17:30 进行交接。");
+    }
+
+    private void retrievedMatch(double distance, String text) {
         when(store.documents("github-101", "doc", 1)).thenReturn(List.of(new ChromaStore.IndexedDocument("doc", "title", 1, 25, "")));
         when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
         when(store.query(eq("github-101"), eq("doc"), any(float[].class), eq(4))).thenReturn(List.of(
-                new ChromaStore.Match("doc", "title", "交班", 0, 1, "工作日 17:30 进行交接。", distance)));
+                new ChromaStore.Match("doc", "title", "交班", 0, 1, text, distance)));
     }
 
     private List<ServerSentEvent<Object>> events() {

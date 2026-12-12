@@ -355,7 +355,9 @@ function handleEvent(turn, event, data) {
             break;
         case 'done':
             turn.cited = data.cited;
-            finishTurn(turn, data.outcome, { answered: '回答完成', insufficient: '资料不足', unverified: '引用校验未通过' }[data.outcome]);
+            finishTurn(turn, data.outcome, {
+                answered: '回答完成', excerpt: '原文摘录', insufficient: '资料不足', unverified: '引用校验未通过'
+            }[data.outcome]);
             break;
         case 'failure':
             turn.text = data.message;
