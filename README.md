@@ -22,6 +22,8 @@
 
 本轮已检索到可用片段时，生成模型繁忙或接口中断会显示带引用的原文摘录，标明原因，并保留跳回原文和导出入口。
 
+工作台顶部的 **导出会话** 把已经完成的带引用回答、原文检索结果和对应来源一起保存为文本。单轮也可独立导出，精确查找会保存该轮当前显示的结果页。
+
 ## 运行起来
 
 需要 Docker 与 Docker Compose v2。可先给 Docker 至少 4 GB 可用内存，并预留镜像及模型的磁盘空间。首次启动会下载约 1.6 GB 的模型，后续使用已有模型。可在另一个终端运行 `docker compose logs -f ollama-models` 查看进度。
@@ -93,6 +95,13 @@ docker compose ps
 
 </details>
 
+<details>
+<summary>查看 Word 表格定位与会话导出</summary>
+
+![从 Word 文档检索表格单元格，带引用地回答审批时限，可导出本次会话](docs/images/word-session.png)
+
+</details>
+
 ## 问答是怎样生成的
 
 ```mermaid
@@ -111,10 +120,10 @@ flowchart LR
 
 | 环节 | 实现 |
 | --- | --- |
-| 文档入库 | Markdown 按标题切片并保留代码块边界。PDF 一次扫描保留原页码，TXT 按文本切片。每份文档一次写入向量库，相同空间内重复上传同名同内容文件会复用原索引。 |
+| 文档入库 | Markdown 按标题切片并保留代码块边界。PDF 保留原页码，TXT 按文本切片。Word 读取正文、内置标题和表格文字，按小节引用。每份文档一次写入向量库，相同空间内重复上传同名同内容文件会复用原索引。 [WordprocessingML 文档结构](https://learn.microsoft.com/en-us/office/open-xml/word/structure-of-a-wordprocessingml-document) |
 | 私有检索 | 服务端以 GitHub 数字用户 ID 确定空间，查询、列举、阅读与删除均带空间过滤。联合检索用文档 ID 限定范围，并复核 Chroma 返回的归属。公开样例空间只读。 [Chroma 元数据筛选](https://docs.trychroma.com/docs/querying-collections/metadata-filtering) |
 | 追问 | 用户选择承接的问答后，最多携带两个前文问题来补全省略的主题。当前问题明确指定编号时优先检索该编号。生成所引用的证据来自本轮检索。 |
-| 带依据的回答 | 语义检索使用余弦相似度筛选。遇到 P1、ERR-301 或 v1.2.0 这类编号时，先从候选片段或正文索引核对编号。多个编号共享的正文候选被填满时，最多单独补查 4 个尚未找到的编号。所选范围缺少编号依据时直接提示资料不足。应用也校验引用编号、回答中的数字和周期性时间限定，发现改写风险时显示原文摘录。 |
+| 带依据的回答 | 语义检索使用余弦相似度筛选。遇到 P1、ERR-301 或 v1.2.0 这类编号时，先从候选片段或正文索引核对编号。多个编号共享的正文候选被填满时，最多单独补查 4 个尚未找到的编号。所选范围缺少编号依据时直接提示资料不足。应用校验引用编号、数字、重复周期及可识别的时限方向，发现改写冲突时显示原文摘录。 |
 | 原文检索 | 仅搜原文通过嵌入模型匹配相关段落，并优先直接返回完整编号的正文命中。精确查找直接读取 Chroma 的正文索引，按片段内的连续文字匹配。已有正文命中的完整编号与精确查找可在模型暂不可用时完成。 [Chroma 全文检索](https://docs.trychroma.com/docs/querying-collections/full-text-search) |
 | 翻页与定位 | 精确查找的上一页和下一页都沿用提交时的文档范围，以及查询时的索引版本。同一空间写入或删除文档后，点击重新查找可从最新结果的第一页开始。阅读器通过片段 ID 读取指定位置所在的 12 段。 [Chroma 按 ID 读取](https://docs.trychroma.com/reference/chroma-api/record/get-records) |
 | 流式体验 | 使用 POST + SSE 发送检索状态和依据。工作台默认在校验后显示结果，开启草稿预览后按浏览器绘制帧更新生成文本。连接空闲时发送注释心跳。用户可以停止当前任务、定位原文或导出本轮结果。 |
@@ -125,7 +134,7 @@ flowchart LR
 
 1. 在 [GitHub 的 Developer settings](https://github.com/settings/developers) 新建 OAuth App。本机的主页为 `http://localhost:8080`，回调为 `http://localhost:8080/login/oauth2/code/github`。
 2. 从 `.env.example` 创建 `.env`，设置 `KB_OAUTH_ENABLED=true`、`GITHUB_OAUTH_CLIENT_ID` 和 `GITHUB_OAUTH_CLIENT_SECRET`，并在 `KB_ALLOWED_GITHUB_IDS` 填入逗号分隔的 GitHub 数字 ID。可在浏览器访问 `https://api.github.com/users/USERNAME`，将 `USERNAME` 替换为实际用户名后查看 `id`。
-3. 执行 `docker compose up -d`，用获准账号登录并进入 **私有空间**。支持批量选择 UTF-8 `.md`、`.txt` 和含文本层的 `.pdf`。一次最多选 30 份，每份最多 6 MB，每空间最多收录 30 份。扫描 PDF 需先做文字识别。
+3. 执行 `docker compose up -d`，用获准账号登录并进入 **私有空间**。支持批量选择 UTF-8 `.md`、`.txt`、Word `.docx` 和含文本层的 `.pdf`。一次最多选 30 份，每份最多 6 MB、72,000 个可提取字符，每空间最多收录 30 份。扫描 PDF 需先做文字识别。
 
 上传中可点 **暂停后续**，等当前文件处理完再暂停。**继续与重试** 只提交未处理或暂时失败的文件。遇到格式或大小错误，按文件提示修正后重新选择。同一空间重传同名且内容相同的文件会复用已有索引，模型忙时也可以取回这条收录记录。
 
@@ -141,6 +150,8 @@ flowchart LR
 </details>
 
 ## 性能
+
+同一文档中，标题、小节和正文完全相同的片段共用一次嵌入计算，每个位置仍有自己的索引记录。在本机预热模型后，用同一份 48 段重复样本对照，嵌入输入从 48 条降到 1 条，模型调用从 3 次降到 1 次。两版都写入了 48 段。这次样本的入库耗时由 5,732 毫秒降到 220 毫秒。
 
 在同一 P1 故障演示问题上，预热后的 SSE 响应体从草稿流式输出的 3,173 字节降为校验后输出的 921 字节，减少约 **71%**。增量事件从 66 条降到 0 条，状态、检索依据和最终结果仍分阶段送达。测量统计 UTF-8 响应体字节。
 
@@ -179,6 +190,7 @@ v1.6.0 将同一空间内并发到达、检索文本完全相同的冷缓存请�
 ```bash
 mvn -B -ntp verify
 node check/smoke.mjs http://localhost:8080
+node check/evaluate.mjs http://localhost:8080
 node check/benchmark.mjs http://localhost:8080 4 answer
 node check/benchmark.mjs http://localhost:8080 4 verified
 node check/benchmark.mjs http://localhost:8080 4 search
@@ -187,7 +199,7 @@ node check/lookup-load.mjs http://localhost:8080 40 8 exact
 node check/lookup-load.mjs http://localhost:8080 20 8 search cold
 ```
 
-Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、多文档过滤、追问范围、校验后输出、精确匹配、翻页游标、按段读取、文档解析、并发向量计算与缓存隔离、索引失败重试和索引写入互斥、SSE 分片、拒答、引用校验与存储重连。Node.js 20+ 的验收脚本需启动完整服务。冒烟测试会在真实索引核对引用定位、未知编号拒答、字面查找及承接 P1 主题的追问。
+Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、文档解析、向量校验与复用、索引失败重试、范围隔离、精确翻页、SSE 分片、引用和时限校验。Node.js 20+ 的冒烟和评估脚本需启动完整服务并启用公开演示。评估脚本检查 9 道固定题，核对答案中的预期事实、引用所在小节、跨文档检索、高亮位置和资料不足时的拒答，并输出 JSON。
 
 在 72 段的巡检样例中，测试逐页读取了全部命中，并验证了删除后的旧游标拒绝、两账号之间的隔离及浏览器翻页。文档栏、问答区和阅读器分别在桌面和 390、320 像素的窄屏下验证。
 
@@ -198,6 +210,8 @@ v1.7.0 的本地浏览器复测覆盖长文档跳转、精确查找高亮、模�
 v1.8.0 的编号覆盖测试将相似度阈值设为 1.0，让检索通过正文索引核对编号。虚构手册中常见编号出现 24 次，稀有编号出现 1 次。联合提问时，新版找到了两种编号的依据。测试还覆盖了生成模型忙和接口返回 503 时回退到带引用原文，以及桌面和 390 像素浏览器中的编号高亮与摘录导出。
 
 v1.9.0 使用模拟 OAuth 和实际 Chroma 验证了文档列表的条件请求与账号隔离。桌面浏览器覆盖了列表刷新、索引变化后返回首页、外部删除已选文档后的范围确认，以及 503 时保留列表和 401 时清空已显示的私有文档列表。390 像素宽的浏览器验证了刷新入口和布局。
+
+v2.0.0 使用模拟 OAuth、实际 Chroma 与 Ollama 复测了 Word 上传、表格检索、引用问答和会话导出。用本地 Caddy HTTPS 访问演示，固定评估的 9 项全部通过。备份演练将索引恢复到独立 Chroma 卷，恢复后的 Word 片段与原索引一致，正文检索和空间过滤结果也已核对。
 
 服务在启动 SSE 异步处理前写入安全响应头。每轮 8 个并发请求、共 1,040 个请求的本地复测中，修复前有 7 个响应头无法解析，修复后全部收到合法的 HTTP 响应。 [Spring Security HeaderWriterFilter](https://docs.spring.io/spring-security/site/docs/current/api/org/springframework/security/web/header/HeaderWriterFilter.html)
 

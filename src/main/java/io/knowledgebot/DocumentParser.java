@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.regex.Pattern;
+import javax.xml.stream.XMLStreamException;
 
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDPage;
@@ -43,7 +44,8 @@ final class DocumentParser {
         switch (extension) {
             case "md", "txt" -> parseText(bytes, extension.equals("md"), passages);
             case "pdf" -> parsePdf(bytes, passages);
-            default -> throw invalid("请上传 UTF-8 Markdown、TXT 或含文本层的 PDF 文件。");
+            case "docx" -> parseDocx(bytes, passages);
+            default -> throw invalid("请上传 UTF-8 Markdown、TXT、Word DOCX 或含文本层的 PDF 文件。");
         }
         if (passages.isEmpty()) {
             throw invalid("文件中没有可检索的文本。扫描版 PDF 请先进行文字识别。");
@@ -84,14 +86,40 @@ final class DocumentParser {
             if (openingFence.isEmpty() && heading.matches()) {
                 addPassages(passages, content.toString(), section, 0);
                 content.setLength(0);
-                String label = heading.group(1).strip();
-                int end = label.offsetByCodePoints(0, Math.min(120, label.codePointCount(0, label.length())));
-                section = label.substring(0, end);
+                section = sectionLabel(heading.group(1));
             } else {
                 content.append(line).append('\n');
             }
         }
         addPassages(passages, content.toString(), section, 0);
+    }
+
+    private void parseDocx(byte[] bytes, List<Passage> passages) {
+        List<DocxText.Block> blocks;
+        try {
+            blocks = DocxText.read(bytes, MAX_TEXT_LENGTH);
+        } catch (IOException | XMLStreamException exception) {
+            throw invalid("无法读取 Word 正文，或正文超过 72,000 个字符。请检查 DOCX 文件并尝试拆分。");
+        }
+        String section = "";
+        var content = new StringBuilder();
+        for (var block : blocks) {
+            String text = clean(block.text());
+            if (block.heading()) {
+                addPassages(passages, content.toString(), section, 0);
+                content.setLength(0);
+                section = sectionLabel(text);
+            } else {
+                content.append(text).append('\n');
+            }
+        }
+        addPassages(passages, content.toString(), section, 0);
+    }
+
+    private String sectionLabel(String text) {
+        String label = text.strip();
+        int end = label.offsetByCodePoints(0, Math.min(120, label.codePointCount(0, label.length())));
+        return label.substring(0, end);
     }
 
     private void parsePdf(byte[] bytes, List<Passage> passages) {

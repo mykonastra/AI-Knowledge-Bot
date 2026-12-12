@@ -98,7 +98,7 @@ label.document-select { cursor: pointer; }
 #active-scope { color: var(--ink); font-weight: 700; white-space: nowrap; }
 #active-document { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .scope-divider { width: 1px; height: 12px; background: #b9c7db; flex: 0 0 auto; }
-#reset-chat { white-space: nowrap; }
+.chat-actions { display: flex; flex-shrink: 0; align-items: center; gap: 7px; white-space: nowrap; }
 .thread { overflow-y: auto; scrollbar-width: thin; padding: 0 clamp(18px, 3vw, 44px); }
 .welcome, .turns, .composer, .composer-caption { max-width: 740px; margin-inline: auto; }
 .welcome { padding: clamp(28px, 6vh, 68px) 0 22px; }

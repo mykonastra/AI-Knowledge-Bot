@@ -21,7 +21,7 @@ cp .env.production.example .env
 ${EDITOR:-nano} .env
 ```
 
-在 `.env` 中填写 `KB_DOMAIN`、`KB_ALLOWED_GITHUB_IDS`、`GITHUB_OAUTH_CLIENT_ID` 和 `GITHUB_OAUTH_CLIENT_SECRET`。`KB_DEMO_ENABLED=false` 是云端默认值。需要展示随项目提供的虚构运维手册时，可设为 `true`。一个实例同时只处理一个推理或索引任务，繁忙时返回提示。
+在 `.env` 中填写 `KB_DOMAIN`、`KB_ALLOWED_GITHUB_IDS`、`GITHUB_OAUTH_CLIENT_ID` 和 `GITHUB_OAUTH_CLIENT_SECRET`。`KB_DEMO_ENABLED=false` 是云端默认值。需要展示随项目提供的虚构运维手册时，可设为 `true`。嵌入和生成共用一个推理并发额度，索引写入单独串行。
 
 云端默认保留一个 Ollama 模型，每个请求使用两个模型线程。内存充足时，可将 `KB_MODEL_SLOTS` 设为 `2`，同时保留嵌入与生成模型。`KB_MODEL_THREADS` 控制线程数，`KB_MODEL_KEEP_ALIVE` 控制空闲后卸载的时间。`ollama-models` 只拉取本机缺失的模型。 [Ollama 的模型并发与内存说明](https://docs.ollama.com/faq)
 
@@ -35,13 +35,13 @@ Caddy 在应用就绪后启动，并为已解析的域名自动申请证书。`c
 
 ## 3. 验收
 
-从云主机之外打开 `https://你的域名/` 并获取 `https://你的域名/healthz`，确认 HTTPS 有效且健康接口返回 `{"status":"up"}`。登录后上传一份可公开用于验收的文档，提问并核对引用、测试资料不足的情况，再用退出登录的会话访问私有 API，预期返回 `401`。如启用演示，在有 Node.js 20+ 的外部机器也可运行 `node check/smoke.mjs https://你的域名` 检查流式问答。
+从云主机之外打开 `https://你的域名/` 并获取 `https://你的域名/healthz`，确认 HTTPS 有效，健康接口返回 `status: up` 和 `indexReady: true`。登录后上传一份可公开用于验收的文档，提问并核对引用、测试资料不足的情况，再用退出登录的会话访问私有 API，预期返回 `401`。如启用演示，在有 Node.js 20+ 的外部机器可运行 `node check/smoke.mjs https://你的域名` 和 `node check/evaluate.mjs https://你的域名`，核对流式问答和固定样例。
 
 更新时拉取目标版本后重复 `up -d --build`。持久化数据卷会随更新保留。
 
 ## 4. 备份并验证恢复
 
-在低流量时段从项目目录运行。脚本会短暂停止应用和 Chroma，校验归档后启动先前运行的服务。归档包含文档索引和抽取文本，生成后请以私有文件保管。OAuth 配置及其他密钥需要单独保存。
+在低流量时段从项目目录运行。脚本会短暂停止应用和 Chroma，校验归档后启动先前运行的服务。归档包含文档索引和抽取文本，生成后请以私有文件保管。项目在 Git 和 Docker 构建中忽略根目录的 `backups/`。OAuth 配置及其他密钥需要单独保存。
 
 ```bash
 mkdir -p backups

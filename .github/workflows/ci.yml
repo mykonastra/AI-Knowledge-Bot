@@ -24,6 +24,8 @@ jobs:
           node --check src/main/resources/static/app.js
           node --check check/smoke.mjs
           node --check check/benchmark.mjs
+          node --check check/lookup-load.mjs
+          node --check check/evaluate.mjs
           bash -n deploy/backup.sh
       - run: |
           docker compose config --quiet

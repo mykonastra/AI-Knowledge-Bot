@@ -269,6 +269,18 @@ final class ChromaStore {
         return response;
     }
 
+    static boolean validVector(float[] vector) {
+        if (vector == null || vector.length == 0) {
+            return false;
+        }
+        for (float coordinate : vector) {
+            if (!Float.isFinite(coordinate)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static String sha256(byte[] value) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value));

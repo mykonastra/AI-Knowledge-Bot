@@ -14,6 +14,7 @@ import java.util.concurrent.CancellationException;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -42,6 +43,8 @@ final class Answers {
     private static final String NO_MATCHES = "所选范围内没有找到相关原文。";
     private static final Pattern ANSWER_START = Pattern.compile("\"answer\"\\s*:\\s*\"");
     private static final Pattern RECURRING_INTERVAL = Pattern.compile("每(?:隔)?([0-9]+(?:\\.[0-9]+)?(?:分钟|小时|秒|天|周|个月))");
+    private static final Pattern RELATIVE_TIMING = Pattern.compile(
+            "([0-9]+(?:\\.[0-9]+)?)(?:个)?(工作日|分钟|小时|秒|天|周|月|年)(以内|以前|之前|以后|之后|内|前|后)");
     private static final Pattern NUMBER = Pattern.compile("[0-9]+(?:[.:][0-9]+)*(?:[%‰])?");
     private static final int MAX_SOURCES = 4;
     private static final int MAX_LOOKUP_OFFSET = DocumentLibrary.DOCUMENT_LIMIT * DocumentParser.MAX_CHUNKS;
@@ -81,6 +84,7 @@ final class Answers {
         }
     }
     private record PromptSource(int number, String title, String section, String text) {}
+    private record RelativeTiming(String duration, boolean before) {}
     private record PromptInput(String question,
                                @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> previousQuestions,
                                List<PromptSource> sources) {}
@@ -391,7 +395,7 @@ final class Answers {
                     sourceCodes(source).stream().anyMatch(requestedCodes::contains)).toList());
         }
         if (!supportedCodes.containsAll(TextSearch.explicitCodes(answer)) || introducesUnsupportedNumber(answer, supportingSources)
-                || dropsRecurringInterval(answer, supportingSources)) {
+                || dropsRecurringInterval(answer, supportingSources) || reversesRelativeTiming(answer, supportingSources)) {
             return originalExcerpts(supportingSources);
         }
         StringBuilder rendered = new StringBuilder(answer);
@@ -438,6 +442,19 @@ final class Answers {
                 .anyMatch(interval -> answer.contains(interval) && !answer.contains("每" + interval)
                         && !answer.contains("每隔" + interval) && !answer.contains("间隔" + interval)
                         && !answer.contains("间隔为" + interval));
+    }
+
+    private boolean reversesRelativeTiming(String draft, List<Source> supportingSources) {
+        Set<RelativeTiming> reference = supportingSources.stream().flatMap(source -> relativeTimings(source.excerpt()))
+                .collect(Collectors.toSet());
+        return relativeTimings(draft).anyMatch(timing -> !reference.contains(timing)
+                && reference.contains(new RelativeTiming(timing.duration(), !timing.before())));
+    }
+
+    private Stream<RelativeTiming> relativeTimings(String text) {
+        String normalized = normalizeNumbers(text).replaceAll("\\s+", "");
+        return RELATIVE_TIMING.matcher(normalized).results().map(match ->
+                new RelativeTiming(match.group(1) + match.group(2), !match.group(3).endsWith("后")));
     }
 
     private JsonNode parseAnswer(String draft) throws JsonProcessingException {

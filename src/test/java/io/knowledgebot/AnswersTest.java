@@ -344,6 +344,16 @@ class AnswersTest {
     }
 
     @Test
+    void reversingTheDirectionOfADurationReturnsTheOriginalExcerpt() {
+        retrievedMatch(0.25, "告警发出后 10 分钟内确认，然后通知负责人。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"告警发出 10 分钟后确认。\",\"citations\":[1]}")));
+        var result = events();
+        assertThat(result.get(result.size() - 2).data().toString()).contains("10 分钟内确认");
+        assertThat(result.getLast().data().toString()).contains("outcome=excerpt", "cited=[1]");
+    }
+
+    @Test
     void anInventedTimeFallsBackToTheOriginalExcerpt() {
         retrievedMatch(0.25, "工作日 17:30 进行交接。");
         when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(

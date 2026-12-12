@@ -104,4 +104,36 @@ class DocumentLibraryTest {
         assertThat(indexed.chunks()).isEqualTo(17);
         verify(store).upsert(eq("github-101"), eq(indexed), anyList(), anyList());
     }
+
+    @Test
+    void repeatedEmbeddingInputsShareAVectorWhileEveryPassageIsStored() {
+        var repeated = new float[]{1f, 3f};
+        var separate = new float[]{2f, 4f};
+        var unique = List.of("值班.md\n交接\n记录未结告警。", "值班.md\n复核\n记录未结告警。");
+        when(embeddings.embed(unique)).thenReturn(List.of(repeated, separate));
+        byte[] document = """
+                ## 交接
+                记录未结告警。
+                ## 交接
+                记录未结告警。
+                ## 复核
+                记录未结告警。
+                """.getBytes(StandardCharsets.UTF_8);
+
+        var indexed = library.add("github-101", "值班.md", document);
+
+        assertThat(indexed.chunks()).isEqualTo(3);
+        verify(embeddings).embed(unique);
+        verify(store).upsert(eq("github-101"), eq(indexed), anyList(), eq(List.of(repeated, repeated, separate)));
+    }
+
+    @Test
+    void inconsistentVectorDimensionsLeaveTheIndexUntouched() {
+        when(embeddings.embed(anyList())).thenReturn(List.of(new float[]{1f}, new float[]{2f, 3f}));
+        byte[] document = "## 交接\n核对告警。\n## 复核\n检查日志。".getBytes(StandardCharsets.UTF_8);
+
+        assertThatThrownBy(() -> library.add("github-101", "值班.md", document)).isInstanceOf(IllegalStateException.class);
+
+        verify(store, never()).upsert(anyString(), any(), anyList(), anyList());
+    }
 }

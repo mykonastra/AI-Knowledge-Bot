@@ -66,6 +66,15 @@ class QueryEmbeddingsTest {
         verify(model, times(2)).embed(anyString());
     }
 
+    @Test
+    void aNonFiniteQueryVectorIsRejectedAndCanBeRecalculated() {
+        when(model.embed(anyString())).thenReturn(new float[]{Float.NaN}, new float[]{1f});
+        assertThatThrownBy(() -> queries.embedIfNeeded("github-101", "几点交接？", () -> true))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(queries.embedIfNeeded("github-101", "几点交接？", () -> true).orElseThrow()).containsExactly(1f);
+        verify(model, times(2)).embed(anyString());
+    }
+
     private void query(CompletableFuture<Optional<float[]>> result) {
         try {
             result.complete(queries.embedIfNeeded("github-101", "几点交接？", () -> true));

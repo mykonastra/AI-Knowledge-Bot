@@ -5,6 +5,7 @@ const ui = {
     draftOption: byId('draft-option'), draftPreview: byId('draft-preview'),
     followupContext: byId('followup-context'), followupContextText: byId('followup-context-text'),
     thread: byId('thread'), turns: byId('turns'), sources: byId('sources'), welcome: byId('welcome'),
+    exportSession: byId('export-session'),
     list: byId('document-list'), file: byId('file'), count: byId('document-count'),
     upload: byId('upload'), refreshLibrary: byId('library-refresh'), selectionRequired: byId('selection-required'),
     libraryStatus: byId('library-status'), reachability: byId('reachability'),
@@ -124,6 +125,7 @@ function updateComposer() {
     byId('model').classList.toggle('mode-hidden', searching);
     byId('character-count').textContent = `${ui.question.value.length} / 500`;
     byId('reset-chat').disabled = state.turns.length === 0;
+    ui.exportSession.hidden = !state.turns.some(turn => !turn.exportButton.hidden);
     ui.upload.disabled = !canWriteDocument();
     ui.refreshLibrary.disabled = !visibleScope() || state.loading || state.writing || !!state.active;
     ui.selectionRequired.hidden = !state.selectionRequired;
@@ -176,7 +178,7 @@ function renderLibrary(redrawDocuments = true) {
     hint.textContent = state.loading ? '正在读取文档列表。'
         : !visibleScope() ? '登录后可访问私有文档。'
         : state.scope === 'demo' ? '示例资料为虚构的团队手册。'
-        : '可批量上传 Markdown、TXT 和 PDF，单份最多 6 MB。';
+        : '可批量上传 Markdown、TXT、Word DOCX 和 PDF，单份最多 6 MB。';
     ui.filter.hidden = state.documents.length < 2;
     byId('document-scope-hint').hidden = state.documents.length < 2;
     if (redrawDocuments) renderDocuments();
@@ -725,23 +727,38 @@ async function loadReaderPage(reader, part, locate = false) {
     }
 }
 
-function exportTurn(turn) {
+function turnText(turn) {
     const searching = turn.mode !== 'answer';
     const references = turn.sources.filter(source => searching || turn.cited.includes(source.number))
         .map(source => `[${source.number}] ${source.title}（${passageLocation(source)}）\n${source.excerpt}`);
     const heading = turn.pager && !turn.pager.nav.hidden ? `命中原文（第 ${turn.pager.index + 1} 页）` : '命中原文';
     const history = turn.previousQuestions.length ? ['前文问题', ...turn.previousQuestions, ''] : [];
     const answerHeading = turn.status.dataset.outcome === 'excerpt' ? '原文摘录' : '回答';
-    const text = (searching ? ['检索词', turn.question, '', heading, ...references]
+    return (searching ? ['检索词', turn.question, '', heading, ...references]
         : [...history, '问题', turn.question, '', answerHeading, turn.text, '', '引用', ...references]).join('\n');
+}
+
+function downloadText(filename, text) {
     const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
     const link = create('a');
     link.href = url;
-    link.download = searching ? '知库原文检索.txt' : '知库问答.txt';
+    link.download = filename;
     document.body.append(link);
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function exportTurn(turn) {
+    downloadText(turn.mode === 'answer' ? '知库问答.txt' : '知库原文检索.txt', turnText(turn));
+}
+
+function exportSession() {
+    const completed = state.turns.filter(turn => !turn.exportButton.hidden);
+    if (!completed.length) return;
+    const workspace = state.scope === 'private' ? '私有空间' : '公开演示';
+    const rounds = completed.map((turn, index) => `第 ${index + 1} 轮\n\n${turnText(turn)}`);
+    downloadText('知库会话.txt', ['知库会话', workspace, '', rounds.join('\n\n────────\n\n')].join('\n'));
 }
 
 async function readEvents(stream, receive) {
@@ -1016,6 +1033,7 @@ byId('library-toggle').addEventListener('click', event => {
     event.currentTarget.closest('.library').dataset.expanded = String(expanded);
 });
 byId('reset-chat').addEventListener('click', () => { clearTurns(); ui.question.focus(); });
+ui.exportSession.addEventListener('click', exportSession);
 byId('reader-back').addEventListener('click', () => closeReader(true));
 ui.readerPrevious.addEventListener('click', () => {
     const reader = state.reader;

@@ -42,7 +42,7 @@
                     <button class="button library-action" id="upload" type="button" hidden>＋ 上传</button>
                 </div>
             </div>
-            <input id="file" type="file" accept=".md,.txt,.pdf,text/plain,text/markdown,application/pdf" multiple hidden>
+            <input id="file" type="file" accept=".md,.txt,.docx,.pdf,text/plain,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/pdf" multiple hidden>
             <p class="library-hint" id="library-hint">正在加载文档列表。</p>
             <input class="document-filter" id="document-filter" type="search" aria-label="按文件名筛选文档"
                    placeholder="按文件名筛选" maxlength="140" hidden>
@@ -62,7 +62,10 @@
     <main class="chat" aria-label="知识库问答">
         <div class="chat-heading">
             <div class="chat-scope"><span id="active-scope">知识库问答</span><span class="scope-divider"></span><span id="active-document">全部文档</span></div>
-            <button type="button" id="reset-chat" class="button small" disabled>＋ 新提问</button>
+            <div class="chat-actions">
+                <button type="button" id="export-session" class="button small outline" hidden>导出会话</button>
+                <button type="button" id="reset-chat" class="button small" disabled>＋ 新提问</button>
+            </div>
         </div>
         <div class="thread" id="thread" tabindex="0" aria-label="问答记录">
             <section class="welcome" id="welcome">

@@ -3,8 +3,8 @@ package io.knowledgebot;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.Semaphore;
 
@@ -99,17 +99,27 @@ final class DocumentLibrary implements ApplicationRunner {
     }
 
     private List<float[]> embed(String title, List<DocumentParser.Passage> passages) {
-        var vectors = new ArrayList<float[]>(passages.size());
-        for (int start = 0; start < passages.size(); start += EMBEDDING_BATCH_SIZE) {
-            List<String> texts = passages.subList(start, Math.min(start + EMBEDDING_BATCH_SIZE, passages.size())).stream()
-                    .map(passage -> title + "\n" + passage.section() + "\n" + passage.text()).toList();
+        List<String> inputs = passages.stream()
+                .map(passage -> title + "\n" + passage.section() + "\n" + passage.text()).toList();
+        List<String> unique = inputs.stream().distinct().toList();
+        var vectors = new HashMap<String, float[]>(unique.size());
+        int dimensions = 0;
+        for (int start = 0; start < unique.size(); start += EMBEDDING_BATCH_SIZE) {
+            List<String> texts = unique.subList(start, Math.min(start + EMBEDDING_BATCH_SIZE, unique.size()));
             var batch = embeddings.embed(texts);
-            if (batch.size() != texts.size() || batch.stream().anyMatch(vector -> vector == null || vector.length == 0)) {
+            if (batch == null || batch.size() != texts.size()) {
                 throw new IllegalStateException("Embedding model returned an incomplete batch");
             }
-            vectors.addAll(batch);
+            for (int index = 0; index < texts.size(); index++) {
+                float[] vector = batch.get(index);
+                if (!ChromaStore.validVector(vector) || (dimensions != 0 && vector.length != dimensions)) {
+                    throw new IllegalStateException("Embedding model returned an invalid document vector");
+                }
+                dimensions = vector.length;
+                vectors.put(texts.get(index), vector);
+            }
         }
-        return vectors;
+        return inputs.stream().map(vectors::get).toList();
     }
 
     void remove(String workspace, String docId) {

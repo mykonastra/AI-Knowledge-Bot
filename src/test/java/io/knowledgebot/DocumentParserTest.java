@@ -2,6 +2,8 @@ package io.knowledgebot;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
@@ -68,9 +70,55 @@ class DocumentParserTest {
     }
 
     @Test
+    void wordReadsHeadingStylesAndTablesInOrder() throws Exception {
+        var passages = parser.parse("应急处置.docx", docx("""
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body>
+                    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>切换步骤</w:t></w:r></w:p>
+                    <w:p><w:r><w:t>先检查 </w:t></w:r><w:r><w:t>检查点 &amp; 应急开关。</w:t></w:r></w:p>
+                    <w:tbl><w:tr>
+                      <w:tc><w:p><w:r><w:t>复核标记</w:t></w:r></w:p></w:tc>
+                      <w:tc><w:p><w:r><w:t>北辰-018</w:t></w:r></w:p></w:tc>
+                    </w:tr></w:tbl>
+                    <w:p><w:pPr><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>收尾检查</w:t></w:r></w:p>
+                    <w:p><w:r><w:t>通知值班员。</w:t></w:r></w:p>
+                  </w:body>
+                </w:document>
+                """));
+        assertThat(passages).extracting(DocumentParser.Passage::section).containsExactly("切换步骤", "收尾检查");
+        assertThat(passages.getFirst().text()).isEqualTo("先检查 检查点 & 应急开关。\n复核标记 | 北辰-018");
+        assertThat(passages.getLast().text()).isEqualTo("通知值班员。");
+        assertThat(passages).extracting(DocumentParser.Passage::page).containsOnly(0);
+    }
+
+    @Test
+    void wordRejectsUnsupportedDeclarationsAndOversizedText() throws Exception {
+        String markup = """
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body><w:p><w:r><w:t>%s</w:t></w:r></w:p></w:body>
+                </w:document>
+                """;
+        byte[] oversized = docx(markup.formatted("字".repeat(72_001)));
+        byte[] withDeclaration = docx("<!DOCTYPE w:document>\n" + markup.formatted("正常正文"));
+        assertThatThrownBy(() -> parser.parse("报告.docx", oversized)).isInstanceOf(ApiProblem.class);
+        assertThatThrownBy(() -> parser.parse("报告.docx", withDeclaration)).isInstanceOf(ApiProblem.class);
+        assertThatThrownBy(() -> parser.parse("报告.docx", new byte[]{1, 2})).isInstanceOf(ApiProblem.class);
+    }
+
+    @Test
     void rejectsInvalidUtf8UnsupportedFilesAndEmptyText() {
         assertThatThrownBy(() -> parser.parse("a.txt", new byte[]{(byte) 0xff})).isInstanceOf(ApiProblem.class);
         assertThatThrownBy(() -> parser.parse("a.html", new byte[]{1})).isInstanceOf(ApiProblem.class);
         assertThatThrownBy(() -> parser.parse("a.md", "  \n# Empty".getBytes(StandardCharsets.UTF_8))).isInstanceOf(ApiProblem.class);
+    }
+
+    private byte[] docx(String xml) throws Exception {
+        var output = new ByteArrayOutputStream();
+        try (var zip = new ZipOutputStream(output)) {
+            zip.putNextEntry(new ZipEntry("word/document.xml"));
+            zip.write(xml.getBytes(StandardCharsets.UTF_8));
+            zip.closeEntry();
+        }
+        return output.toByteArray();
     }
 }

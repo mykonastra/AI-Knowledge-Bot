@@ -94,8 +94,8 @@ final class QueryEmbeddings {
     private float[] embedAndCache(Key key, String question) {
         // Qwen3 Embedding uses an instruction for queries and raw text for indexed passages.
         float[] vector = model.embed("Instruct: Retrieve passages that answer the user's question\nQuery: " + question);
-        if (vector == null || vector.length == 0) {
-            throw new IllegalStateException("Embedding model returned an empty query vector");
+        if (!ChromaStore.validVector(vector)) {
+            throw new IllegalStateException("Embedding model returned an invalid query vector");
         }
         synchronized (cache) {
             cache.put(key, new Entry(vector, System.nanoTime() + TTL_NANOS));
