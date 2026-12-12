@@ -4,6 +4,7 @@ import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -36,6 +37,15 @@ record TextSearch(String storagePattern, Pattern previewPattern) {
         var codes = identifiers(text);
         codes.removeIf(code -> !EXPLICIT_CODE.matcher(code).matches());
         return codes;
+    }
+
+    static String keepContextCodes(String text, Set<String> activeCodes) {
+        return IDENTIFIER.matcher(text).replaceAll(match -> {
+            String original = match.group();
+            String code = original.toLowerCase(Locale.ROOT);
+            return EXPLICIT_CODE.matcher(code).matches() && !activeCodes.contains(code)
+                    ? " " : Matcher.quoteReplacement(original);
+        });
     }
 
     static String anyCode(Collection<String> codes) {

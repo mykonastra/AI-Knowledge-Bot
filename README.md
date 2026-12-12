@@ -12,6 +12,8 @@
 
 左侧可勾选一份或多份文档，清空勾选后检索整个空间。输入框下方可选择 **问答并引用**、**仅搜原文** 或 **精确查找**。仅搜原文适合用自然语言描述线索。精确查找适合查故障编号、版本号和原句，忽略字母大小写，每页展示最多 4 段并高亮首处命中。点击命中可打开原文所在页，私有空间还支持批量上传和按文件名筛选。
 
+点击回答下方的 **追问** 可带上最近两条前文问题，在当前选定文档中重新检索。页面默认先显示依据和生成状态，引用校验完成后展示正文。勾选 **预览草稿** 后，可以在生成时看到带「草稿待校验」标记的文本。
+
 ## 运行起来
 
 需要 Docker 与 Docker Compose v2。可先给 Docker 至少 4 GB 可用内存，并预留镜像及模型的磁盘空间。首次启动会下载约 1.6 GB 的模型，后续使用已有模型。可在另一个终端运行 `docker compose logs -f ollama-models` 查看进度。
@@ -24,6 +26,13 @@ docker compose ps
 ```
 
 待 `app` 显示 `healthy` 后打开本地工作台，点击内置示例问题。四份团队手册均为虚构资料。遇到端口冲突时，可以从 `.env.example` 复制一份 `.env` 并修改 `APP_PORT`。如同时启用 OAuth，也请同步调整 `KB_PUBLIC_ORIGIN` 和 GitHub 回调地址。 [打开本地工作台](http://localhost:8080)
+
+<details>
+<summary>查看接续 P1 故障主题的追问</summary>
+
+![上一轮问 P1 确认时限，追问同步频率后返回每 30 分钟一次及对应原文](docs/images/follow-up.png)
+
+</details>
 
 <details>
 <summary>查看工作台首页</summary>
@@ -64,7 +73,7 @@ docker compose ps
 
 ```mermaid
 flowchart LR
-    U[浏览器] -->|问题、文档与会话| A[Spring Boot]
+    U[浏览器] -->|问题、可选前文、文档与会话| A[Spring Boot]
     A <-->|OAuth2 授权码与 PKCE| G[GitHub]
     A -->|提取标题、页码与正文| P[文档切片]
     P -->|计算嵌入| E[Spring AI · Ollama 嵌入模型]
@@ -73,17 +82,18 @@ flowchart LR
     Q -->|缓存未命中| E
     A <-->|按空间及文档过滤，检索向量或正文| C
     A <-->|仅问答模式提交问题与片段| M[Spring AI · Ollama 生成模型]
-    A -->|SSE 状态、原文、增量与最终结果| U
+    A -->|SSE 状态、依据、可选草稿与校验结果| U
 ```
 
 | 环节 | 实现 |
 | --- | --- |
 | 文档入库 | Markdown 按标题切片并保留代码块边界。PDF 一次扫描保留原页码，TXT 按文本切片。每份文档一次写入向量库，相同空间内重复上传同名同内容文件会复用原索引。 |
 | 私有检索 | 服务端以 GitHub 数字用户 ID 确定空间，查询、列举、阅读与删除均带空间过滤。联合检索用文档 ID 限定范围，并复核 Chroma 返回的归属。公开样例空间只读。 [Chroma 元数据筛选](https://docs.trychroma.com/docs/querying-collections/metadata-filtering) |
+| 追问 | 用户选择承接的问答后，最多携带两个前文问题来补全省略的主题。当前问题明确指定编号时优先检索该编号。生成所引用的证据来自本轮检索。 |
 | 带依据的回答 | 语义检索使用余弦相似度筛选。遇到 P1、ERR-301 或 v1.2.0 这类编号时，先从候选片段或精确查找核对编号。所选范围缺少编号依据时直接提示资料不足。应用也校验引用编号、回答中的数字和周期性时间限定，发现改写风险时显示原文摘录。 |
 | 原文检索 | 仅搜原文通过嵌入模型匹配相关段落。精确查找直接读取 Chroma 的正文索引，按片段内的连续文字匹配，模型暂不可用时仍可查询已有索引。 [Chroma 全文检索](https://docs.trychroma.com/docs/querying-collections/full-text-search) |
 | 翻页与定位 | 精确查找的后续页沿用提交时的文档范围。同一空间写入或删除文档后，旧游标失效，可以重新查找。阅读器通过片段 ID 读取指定位置所在的 12 段。 [Chroma 按 ID 读取](https://docs.trychroma.com/reference/chroma-api/record/get-records) |
-| 流式体验 | 使用 POST + SSE，先显示检索依据，再送回生成增量。连接空闲时发送注释心跳。用户可以停止当前任务、定位原文或导出本轮结果。 |
+| 流式体验 | 使用 POST + SSE 发送检索状态和依据。工作台默认在校验后显示结果，开启草稿预览后按浏览器绘制帧更新生成文本。连接空闲时发送注释心跳。用户可以停止当前任务、定位原文或导出本轮结果。 |
 
 默认用 `qwen3-embedding:0.6b` 计算嵌入，用 `qwen2.5:1.5b` 生成。文档文本、向量和问题由部署环境内的 Chroma 与 Ollama 处理。GitHub 用于身份验证。引用编号校验可减少无依据回答，语义正确性仍应通过原文核对。
 
@@ -94,6 +104,8 @@ flowchart LR
 3. 执行 `docker compose up -d`，用获准账号登录并进入 **私有空间**。支持批量选择 UTF-8 `.md`、`.txt` 和含文本层的 `.pdf`。每份最多 6 MB，每空间最多 30 份。失败文件会单独列出，已收录的文件可以继续提问。扫描 PDF 需先做文字识别。
 
 ## 性能
+
+在同一 P1 故障演示问题上，预热后的 SSE 响应体从草稿流式输出的 3,173 字节降为校验后输出的 921 字节，减少约 **71%**。增量事件从 66 条降到 0 条，状态、检索依据和最终结果仍分阶段送达。测量统计 UTF-8 响应体字节。
 
 在同一份 72 段的虚构巡检手册上，从引用定位到第 55 段。v1.3.0 返回全部段落，JSON 响应体为 23,014 字节。v1.4.0 读取第 49–60 段，返回 4,012 字节，响应体减少约 **82.6%**。复测使用同一份既有索引。
 
@@ -116,12 +128,13 @@ flowchart LR
 mvn -B -ntp verify
 node check/smoke.mjs http://localhost:8080
 node check/benchmark.mjs http://localhost:8080 4 answer
+node check/benchmark.mjs http://localhost:8080 4 verified
 node check/benchmark.mjs http://localhost:8080 4 search
 node check/lookup-load.mjs http://localhost:8080 40 8 search
 node check/lookup-load.mjs http://localhost:8080 40 8 exact
 ```
 
-Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、多文档过滤、精确匹配、翻页游标、按段读取、文档解析、缓存隔离、SSE 分片、拒答、引用校验和存储重连。Node.js 20+ 的验收脚本需启动完整服务。冒烟测试会在真实索引核对引用定位、未知编号拒答和字面查找。
+Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、多文档过滤、追问范围、校验后输出、精确匹配、翻页游标、按段读取、文档解析、缓存隔离、SSE 分片、拒答、引用校验和存储重连。Node.js 20+ 的验收脚本需启动完整服务。冒烟测试会在真实索引核对引用定位、未知编号拒答、字面查找及承接 P1 主题的追问。
 
 在 72 段的巡检样例中，测试逐页读取了全部命中，并验证了删除后的旧游标拒绝、两账号之间的隔离及浏览器翻页。文档栏、问答区和阅读器分别在桌面和 390、320 像素的窄屏下验证。
 
@@ -139,9 +152,19 @@ Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、多文档过滤、精确匹配
 
 `question` 接收 1–500 个字符，`documentIds` 接收最多 30 个文档 ID。省略范围或传空数组会检索全部文档。已有调用可继续传单个 `documentId`。`mode` 默认是 `answer`，`search` 对应仅搜原文，`exact` 对应精确查找。精确查找返回的 `sources[].match` 是原文首处命中的 UTF-16 起止位置，起点包含，终点排除。
 
+问答可传入 `previousQuestions` 接续前文，按时间顺序传最多两条问题，每条 1–500 个字符。`streamDraft` 控制是否返回生成草稿，浏览器默认传 `false`。API 省略该字段时会返回流式增量，兼容已有调用。
+
+```json
+{
+  "question": "它多久同步一次进展？",
+  "previousQuestions": ["P1 故障需要在多久内确认？"],
+  "streamDraft": false
+}
+```
+
 精确查找还有后续页时，`done.nextCursor` 会携带游标。下一次请求沿用原问题和文档范围，将该值传入 `cursor`。索引或范围变化时，SSE `failure.status` 为 `409`，重新查找从第一页开始。浏览器的导出按钮保存当前显示的精确查找结果。
 
-SSE 事件包括 `status`、`sources`、`token`、`replace`、`done` 与 `failure`。`token` 携带生成中的正文增量，`replace` 用带引用的正文、原文摘录或拒答内容替换草稿。原文检索成功时发送 `sources` 与 `done`，其中 `done.outcome` 为 `matched`，`cited` 为空数组。写操作和 SSE 请求使用会话 Cookie 与 CSRF 请求头。
+SSE 事件包括 `status`、`sources`、`token`、`replace`、`done` 与 `failure`。`token` 携带可选的草稿增量，`replace` 携带本轮最终展示的带引用回答、原文摘录或拒答。原文检索成功时发送 `sources` 与 `done`，其中 `done.outcome` 为 `matched`，`cited` 为空数组。写操作和 SSE 请求使用会话 Cookie 与 CSRF 请求头。
 
 ## 云端部署
 

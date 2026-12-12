@@ -8,6 +8,7 @@ import java.util.Map;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.knowledgebot.Answers.Mode;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
@@ -20,6 +21,7 @@ import reactor.core.publisher.Flux;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -263,6 +265,45 @@ class AnswersTest {
     }
 
     @Test
+    void verifiedOnlyModeKeepsSourcesAndDropsIncorrectProvisionalText() {
+        retrievedMatch(0.25, "工作日 17:30 进行交接。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.concat(Flux.just(
+                reply("{\"answer\":\"工作日 19:30"),
+                reply(" 进行交接。\",\"citations\":[1]}")), Flux.never()));
+        var events = events(new Answers.Request("几点交班？", List.of("doc"), Mode.ANSWER, null, List.of(), false));
+        assertThat(events).extracting(ServerSentEvent::event)
+                .containsExactly("status", "sources", "status", "replace", "done");
+        assertThat(events.get(3).data().toString()).contains("17:30");
+        assertThat(events).allSatisfy(event -> assertThat(event.data().toString()).doesNotContain("19:30"));
+        assertThat(events.getLast().data().toString()).contains("outcome=excerpt");
+    }
+
+    @Test
+    void followupUsesPriorQuestionsForRetrievalAndPassesThemSeparatelyFromSources() throws Exception {
+        var documents = List.of("doc");
+        String latest = "它多久同步一次进展？";
+        String earlier = "P1 故障需要在多久内确认？";
+        when(store.hasDocuments("github-101", documents)).thenReturn(true);
+        when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
+        when(store.query(eq("github-101"), eq(documents), any(float[].class), eq(8))).thenReturn(List.of(
+                new ChromaStore.Match("doc", "手册", "P2 故障", 0, 2, "P2 每 60 分钟同步。", 0.15),
+                new ChromaStore.Match("doc", "手册", "P1 故障响应", 0, 1, "P1 每 30 分钟同步一次进展。", 0.17)));
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(
+                reply("{\"answer\":\"P1 每 30 分钟同步一次进展。\",\"citations\":[1]}")));
+
+        var events = events(new Answers.Request(latest, documents, Mode.ANSWER, null, List.of(earlier), false));
+        assertThat(events.get(1).data().toString()).contains("P1").doesNotContain("P2");
+        assertThat(events.getLast().data().toString()).contains("outcome=answered");
+        verify(embeddings).embed(contains(latest + "\n" + earlier));
+        var prompt = ArgumentCaptor.forClass(Prompt.class);
+        verify(chat).stream(prompt.capture());
+        var body = new ObjectMapper().readTree(prompt.getValue().getInstructions().getLast().getText());
+        assertThat(body.path("question").asText()).isEqualTo(latest);
+        assertThat(body.path("previousQuestions").path(0).asText()).isEqualTo(earlier);
+        assertThat(body.path("sources").size()).isEqualTo(1);
+    }
+
+    @Test
     void queryVectorsAreReusedOnlyWithinTheSameWorkspace() {
         when(embeddings.embed(anyString())).thenReturn(new float[]{1f}, new float[]{2f});
         var queryEmbeddings = new QueryEmbeddings(embeddings, inference);
@@ -293,7 +334,11 @@ class AnswersTest {
     }
 
     private List<ServerSentEvent<Object>> events(String question, List<String> scope, Mode mode, String cursor) {
-        return answers.stream("github-101", question, scope, mode, cursor).collectList().block(Duration.ofSeconds(5));
+        return events(new Answers.Request(question, scope, mode, cursor, List.of(), true));
+    }
+
+    private List<ServerSentEvent<Object>> events(Answers.Request request) {
+        return answers.stream("github-101", request).collectList().block(Duration.ofSeconds(5));
     }
 
     private ChatResponse reply(String text) {

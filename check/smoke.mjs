@@ -74,6 +74,22 @@ assert.ok(p1.at(-1).data.cited.some(number =>
         && source.title === '生产故障分级.md' && source.section === 'P1 故障响应')));
 console.log(`通用检索与引用通过（${p1Tokens.length} 个 token 事件）`);
 
+const priorQuestion = 'P1 故障需要在多久内确认？';
+const followup = await events(await ask('它多久同步一次进展？', {
+    previousQuestions: [priorQuestion], streamDraft: false,
+}));
+assert.ok(['answered', 'excerpt'].includes(followup.at(-1).data.outcome), JSON.stringify(followup.at(-1)));
+assert.equal(followup.filter(event => event.name === 'token').length, 0);
+assert.match(followup.findLast(event => event.name === 'replace').data.text, /(?:每(?:隔)?|间隔(?:为|是)?)[\s：:]*30\s*分钟/);
+assert.ok(followup.find(event => event.name === 'sources').data.some(source => source.section === 'P1 故障响应'));
+
+const followupOutsideSelection = await events(await ask('它多久同步一次进展？', {
+    previousQuestions: [priorQuestion], streamDraft: false, documentId: release.id,
+}));
+assert.equal(followupOutsideSelection.at(-1).data.outcome, 'insufficient');
+assert.deepEqual(followupOutsideSelection.find(event => event.name === 'sources').data, []);
+console.log('接续前文、校验后输出及追问范围隔离通过');
+
 const scoped = await events(await ask('常规生产发布窗口是什么时候？', { documentId: release.id }));
 const scopedSources = scoped.find(event => event.name === 'sources').data;
 assert.ok(scopedSources.length > 0 && scopedSources.every(source => source.documentId === release.id));

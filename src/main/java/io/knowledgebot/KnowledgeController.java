@@ -79,7 +79,9 @@ final class KnowledgeController {
                     @Pattern(regexp = DOCUMENT_ID) String documentId,
                     @Size(max = DocumentLibrary.DOCUMENT_LIMIT) List<@NotNull @Pattern(regexp = DOCUMENT_ID) String> documentIds,
                     @Pattern(regexp = "answer|search|exact") String mode,
-                    @Pattern(regexp = Answers.CURSOR_FORMAT) String cursor) {
+                    @Pattern(regexp = Answers.CURSOR_FORMAT) String cursor,
+                    @Size(max = 2) List<@NotBlank @Size(max = 500) String> previousQuestions,
+                    Boolean streamDraft) {
         Answers.Mode selectedMode() {
             return mode == null ? Answers.Mode.ANSWER : Answers.Mode.valueOf(mode.toUpperCase(Locale.ROOT));
         }
@@ -92,6 +94,10 @@ final class KnowledgeController {
                 return List.of(documentId);
             }
             return documentIds == null ? List.of() : documentIds.stream().distinct().toList();
+        }
+
+        List<String> history() {
+            return previousQuestions == null ? List.of() : previousQuestions.stream().map(String::strip).toList();
         }
     }
 
@@ -141,9 +147,14 @@ final class KnowledgeController {
         if (question.cursor() != null && mode != Answers.Mode.EXACT) {
             throw new ApiProblem(HttpStatus.BAD_REQUEST, "只有精确查找支持翻页。");
         }
+        var history = question.history();
+        if (!history.isEmpty() && mode != Answers.Mode.ANSWER) {
+            throw new ApiProblem(HttpStatus.BAD_REQUEST, "只有问答支持接续前文。");
+        }
+        var request = new Answers.Request(question.question().strip(), question.selectedDocuments(), mode,
+                question.cursor(), history, !Boolean.FALSE.equals(question.streamDraft()));
         return ResponseEntity.ok().header("X-Accel-Buffering", "no")
-                .body(answers.stream(workspace, question.question().strip(), question.selectedDocuments(),
-                        mode, question.cursor()));
+                .body(answers.stream(workspace, request));
     }
 
     @GetMapping("/healthz")

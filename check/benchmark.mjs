@@ -10,7 +10,7 @@ const scenario = [
 const rounds = Number(process.argv[3] ?? '1');
 assert.ok(Number.isInteger(rounds) && rounds >= 1 && rounds <= 8, '轮数须为 1–8。');
 const mode = process.argv[4] ?? 'answer';
-assert.ok(['answer', 'search'].includes(mode), '模式须为 answer 或 search。');
+assert.ok(['answer', 'verified', 'search'].includes(mode), '模式须为 answer、verified 或 search。');
 
 const sessionResponse = await fetch(new URL('/api/session', origin));
 assert.equal(sessionResponse.status, 200);
@@ -29,7 +29,7 @@ async function measure(question) {
             'Content-Type': 'application/json',
             Accept: 'text/event-stream',
         },
-        body: JSON.stringify(mode === 'search' ? { question, mode } : { question }),
+        body: JSON.stringify(mode === 'search' ? { question, mode } : { question, streamDraft: mode !== 'verified' }),
         signal: AbortSignal.timeout(175_000),
     });
     assert.equal(response.status, 200);
@@ -41,17 +41,23 @@ async function measure(question) {
     let firstTokenMs = null;
     let doneMs = null;
     let outcome = null;
+    let responseBytes = 0;
+    let tokenEvents = 0;
     try {
         while (true) {
             const chunk = await reader.read();
             if (chunk.done) break;
+            responseBytes += chunk.value.byteLength;
             buffer += decoder.decode(chunk.value, { stream: true });
             let boundary;
             while ((boundary = /\r?\n\r?\n/.exec(buffer))) {
                 const event = buffer.slice(0, boundary.index);
                 buffer = buffer.slice(boundary.index + boundary[0].length);
                 if (event.startsWith('event:sources')) sourcesMs ??= time();
-                if (event.startsWith('event:token')) firstTokenMs ??= time();
+                if (event.startsWith('event:token')) {
+                    firstTokenMs ??= time();
+                    tokenEvents++;
+                }
                 if (event.startsWith('event:done')) {
                     doneMs = time();
                     outcome = JSON.parse(event.split('\n').find(line => line.startsWith('data:')).slice(5)).outcome;
@@ -65,9 +71,11 @@ async function measure(question) {
     assert.ok(doneMs !== null, '没有收到答复结束事件。');
     if (mode === 'search') {
         assert.equal(outcome, 'matched');
+    }
+    if (mode !== 'answer') {
         assert.equal(firstTokenMs, null);
     }
-    return { sourcesMs, firstTokenMs, doneMs, outcome };
+    return { sourcesMs, firstTokenMs, doneMs, outcome, responseBytes, tokenEvents };
 }
 
 for (let round = 1; round <= rounds; round++) {

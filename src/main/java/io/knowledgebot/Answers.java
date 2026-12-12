@@ -57,6 +57,10 @@ final class Answers {
             例如 {"answer":"访客需携带预约凭证。","citations":[1]}
             如果资料不足，写 {"answer":"没有找到足够的资料来回答这个问题。","citations":[0]}
             """;
+    private static final String FOLLOWUP_RULES = """
+            previousQuestions 按时间顺序列出用户前两轮的问题，用于理解 question 中省略的对象及事项。
+            回答 question 中的最新问题。当前问题明确指定的对象优先。所有事实要有 sources 依据。
+            """;
     private final ChromaStore store;
     private final QueryEmbeddings embeddings;
     private final ChatModel chat;
@@ -66,6 +70,8 @@ final class Answers {
 
     enum Mode { ANSWER, SEARCH, EXACT }
 
+    record Request(String question, List<String> documentIds, Mode mode, String cursor,
+                   List<String> previousQuestions, boolean streamDraft) {}
     record Source(int number, String documentId, String title, String section, int page, int part, String excerpt,
                   @JsonInclude(JsonInclude.Include.NON_NULL) TextSearch.Range match) {}
     private record Retrieval(List<Source> sources, Set<String> missingCodes, String nextCursor) {
@@ -74,7 +80,9 @@ final class Answers {
         }
     }
     private record PromptSource(int number, String title, String section, String text) {}
-    private record PromptInput(String question, List<PromptSource> sources) {}
+    private record PromptInput(String question,
+                               @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> previousQuestions,
+                               List<PromptSource> sources) {}
 
     Answers(ChromaStore store, QueryEmbeddings embeddings, ChatModel chat, InferenceGate inference, ObjectMapper json,
             KnowledgeSettings settings) {
@@ -86,15 +94,16 @@ final class Answers {
         this.settings = settings;
     }
 
-    Flux<ServerSentEvent<Object>> stream(String workspace, String question, List<String> documentIds, Mode mode,
-                                        String cursor) {
+    Flux<ServerSentEvent<Object>> stream(String workspace, Request request) {
+        var mode = request.mode();
+        var context = QuestionContext.from(request.question(), request.previousQuestions());
         Flux<ServerSentEvent<Object>> answerEvents = Flux.concat(
                         Flux.just(event("status", Map.of("stage", "retrieving"))),
                         Mono.fromCallable(() -> inference.lookup(() -> mode == Mode.EXACT
-                                        ? findOriginal(workspace, question, documentIds, cursor)
-                                        : retrieve(workspace, question, documentIds)))
+                                        ? findOriginal(workspace, request.question(), request.documentIds(), request.cursor())
+                                        : retrieve(workspace, context, request.documentIds())))
                                 .subscribeOn(Schedulers.boundedElastic())
-                                .flatMapMany(found -> mode == Mode.ANSWER ? answer(question, found) : search(found)))
+                                .flatMapMany(found -> mode == Mode.ANSWER ? answer(context, found, request.streamDraft()) : search(found)))
                 .onErrorResume(ApiProblem.class, error -> Flux.just(event("failure",
                         Map.of("message", error.getMessage(), "status", error.status().value()))))
                 .onErrorResume(error -> {
@@ -159,8 +168,9 @@ final class Answers {
         return List.copyOf(hits);
     }
 
-    private Retrieval retrieve(String workspace, String question, List<String> documentIds) {
-        var requestedCodes = TextSearch.explicitCodes(question);
+    private Retrieval retrieve(String workspace, QuestionContext context, List<String> documentIds) {
+        String question = context.retrievalText();
+        var requestedCodes = context.requiredCodes();
         var vector = embeddings.embedIfNeeded(workspace, question, () -> store.hasDocuments(workspace, documentIds));
         if (vector.isEmpty()) {
             return new Retrieval(List.of(), requestedCodes);
@@ -246,7 +256,7 @@ final class Answers {
                 : Flux.just(matchEvent, completion);
     }
 
-    private Flux<ServerSentEvent<Object>> answer(String question, Retrieval found) {
+    private Flux<ServerSentEvent<Object>> answer(QuestionContext context, Retrieval found, boolean streamDraft) {
         var sources = found.sources();
         var matchEvent = event("sources", sources);
         if (!found.missingCodes().isEmpty()) {
@@ -256,21 +266,22 @@ final class Answers {
         if (sources.isEmpty()) {
             return Flux.just(matchEvent, event("replace", Map.of("text", NO_EVIDENCE)), done("insufficient", Set.of()));
         }
-        return Flux.concat(Flux.just(matchEvent), inference.stream(() -> generate(question, sources)));
+        return Flux.concat(Flux.just(matchEvent), inference.stream(() -> generate(context, sources, streamDraft)));
     }
 
-    private Flux<ServerSentEvent<Object>> generate(String question, List<Source> sources) {
+    private Flux<ServerSentEvent<Object>> generate(QuestionContext context, List<Source> sources, boolean streamDraft) {
         var requestSources = sources.stream().map(source -> new PromptSource(source.number(), source.title(),
                 source.section(), source.excerpt())).toList();
         String payload;
         try {
-            payload = json.writeValueAsString(new PromptInput(question, requestSources));
+            payload = json.writeValueAsString(new PromptInput(context.question(), context.previousQuestions(), requestSources));
         } catch (JsonProcessingException exception) {
             return Flux.error(new IllegalStateException("Could not encode prompt", exception));
         }
-        var draft = new AnswerDraft();
+        var draft = new AnswerDraft(streamDraft);
         var options = OllamaChatOptions.builder().format(answerSchema(sources.size())).build();
-        var prompt = new Prompt(List.of(new SystemMessage(SYSTEM), new UserMessage(payload)), options);
+        String system = context.previousQuestions().isEmpty() ? SYSTEM : SYSTEM + FOLLOWUP_RULES;
+        var prompt = new Prompt(List.of(new SystemMessage(system), new UserMessage(payload)), options);
         Flux<ServerSentEvent<Object>> tokens = Flux.defer(() -> chat.stream(prompt))
                 .timeout(Duration.ofSeconds(120))
                 .<String>handle((reply, sink) -> {
@@ -286,7 +297,7 @@ final class Answers {
                 .filter(delta -> !delta.isEmpty())
                 .map(delta -> event("token", Map.of("text", delta)));
         return Flux.concat(Flux.just(event("status", Map.of("stage", "generating"))), tokens,
-                Flux.defer(() -> finish(draft.result(), sources, TextSearch.explicitCodes(question))));
+                Flux.defer(() -> finish(draft.result(), sources, context.requiredCodes())));
     }
 
     private Map<String, Object> answerSchema(int sourceCount) {
@@ -392,10 +403,15 @@ final class Answers {
 
     private final class AnswerDraft {
         private final StringBuilder raw = new StringBuilder();
+        private final boolean streamDraft;
         private int next;
         private boolean answerClosed;
         private String pendingSurrogate = "";
         private JsonNode parsed;
+
+        private AnswerDraft(boolean streamDraft) {
+            this.streamDraft = streamDraft;
+        }
 
         String append(String chunk) {
             if (chunk.length() > MAX_DRAFT_LENGTH - raw.length()) {
@@ -403,7 +419,7 @@ final class Answers {
                         "生成结果超出长度限制。可切换「仅搜原文」查看依据。");
             }
             raw.append(chunk);
-            if (answerClosed) {
+            if (!streamDraft || answerClosed) {
                 return "";
             }
             if (next == 0) {

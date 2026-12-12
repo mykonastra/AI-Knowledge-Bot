@@ -2,6 +2,8 @@ const byId = id => document.getElementById(id);
 const ui = {
     question: byId('question'), form: byId('ask-form'), send: byId('ask'), stop: byId('stop'),
     mode: byId('lookup-mode'),
+    draftOption: byId('draft-option'), draftPreview: byId('draft-preview'),
+    followupContext: byId('followup-context'), followupContextText: byId('followup-context-text'),
     thread: byId('thread'), turns: byId('turns'), sources: byId('sources'), welcome: byId('welcome'),
     list: byId('document-list'), file: byId('file'), count: byId('document-count'),
     upload: byId('upload'), libraryStatus: byId('library-status'), reachability: byId('reachability'),
@@ -12,7 +14,7 @@ const ui = {
 };
 const state = {
     session: null, scope: null, documentIds: new Set(), documents: [], turns: [], active: null,
-    sourceTurn: null, reader: null, loading: false, writing: false, listVersion: 0
+    sourceTurn: null, reader: null, loading: false, writing: false, listVersion: 0, previousQuestions: []
 };
 
 function create(tag, className, text) {
@@ -92,11 +94,20 @@ function updateComposer() {
     ui.stop.hidden = !state.active;
     ui.stop.textContent = state.active?.pageRequest ? '停止翻页' : searching ? '停止检索' : '停止生成';
     ui.mode.disabled = !ready || !!state.active;
+    ui.draftOption.hidden = searching;
+    ui.draftPreview.disabled = !ready || !!state.active || searching;
     byId('send-label').textContent = searching ? '检索' : '发送';
     byId('model').classList.toggle('mode-hidden', searching);
     byId('character-count').textContent = `${ui.question.value.length} / 500`;
     byId('reset-chat').disabled = state.turns.length === 0;
     ui.upload.disabled = state.writing || state.loading || !!state.active;
+}
+
+function setFollowup(previousQuestions) {
+    state.previousQuestions = previousQuestions;
+    ui.followupContext.hidden = previousQuestions.length === 0;
+    ui.followupContextText.textContent = previousQuestions.join(' / ');
+    ui.followupContextText.title = previousQuestions.join('\n');
 }
 
 function updateWelcome() {
@@ -235,7 +246,9 @@ function clearTurns() {
     const active = state.active;
     state.active = null;
     active?.controller.abort();
+    for (const turn of state.turns) clearDraftRender(turn);
     state.turns = [];
+    setFollowup([]);
     ui.turns.replaceChildren();
     setEvidence(null);
     updateWelcome();
@@ -278,7 +291,7 @@ async function start() {
     }
 }
 
-function appendTurn(question, mode) {
+function appendTurn(question, mode, previousQuestions, streamDraft) {
     const row = create('article', 'turn');
     const header = create('div', 'answer-header');
     const status = create('span', 'answer-status', '检索中');
@@ -295,14 +308,34 @@ function appendTurn(question, mode) {
     exportButton.type = 'button';
     exportButton.hidden = true;
     actions.append(evidenceButton, exportButton);
-    row.append(create('div', 'user-message', question), header, content, actions);
+    let followupButton;
+    if (mode === 'answer') {
+        followupButton = create('button', 'button outline', '追问');
+        followupButton.type = 'button';
+        followupButton.hidden = true;
+        actions.append(followupButton);
+    }
+    row.append(create('div', 'user-message', question));
+    if (previousQuestions.length) {
+        const previous = create('p', 'turn-context', '接续前文 ' + previousQuestions.join(' / '));
+        previous.title = previousQuestions.join('\n');
+        row.append(previous);
+    }
+    row.append(header, content, actions);
     ui.turns.append(row);
     const turn = {
-        row, question, mode, status, content, evidenceButton, exportButton,
-        workspace: state.scope, documentIds: [...state.documentIds], text: '', sources: [], cited: [], final: false
+        row, question, mode, status, content, evidenceButton, exportButton, followupButton,
+        workspace: state.scope, documentIds: [...state.documentIds], previousQuestions, streamDraft,
+        text: '', sources: [], cited: [], final: false, draftFrame: null, draftNode: null, pendingDraft: ''
     };
     evidenceButton.addEventListener('click', () => setEvidence(turn, turn.cited[0] ?? 1, true));
     exportButton.addEventListener('click', () => exportTurn(turn));
+    followupButton?.addEventListener('click', () => {
+        ui.mode.value = 'answer';
+        setFollowup([...turn.previousQuestions, turn.question].slice(-2));
+        updateComposer();
+        ui.question.focus();
+    });
     if (mode === 'exact') addLookupPager(turn);
     state.turns.push(turn);
     updateWelcome();
@@ -593,8 +626,9 @@ function exportTurn(turn) {
     const references = turn.sources.filter(source => searching || turn.cited.includes(source.number))
         .map(source => `[${source.number}] ${source.title}（${passageLocation(source)}）\n${source.excerpt}`);
     const heading = turn.pager && !turn.pager.nav.hidden ? `命中原文（第 ${turn.pager.index + 1} 页）` : '命中原文';
+    const history = turn.previousQuestions.length ? ['前文问题', ...turn.previousQuestions, ''] : [];
     const text = (searching ? ['检索词', turn.question, '', heading, ...references]
-        : ['问题', turn.question, '', '回答', turn.text, '', '引用', ...references]).join('\n');
+        : [...history, '问题', turn.question, '', '回答', turn.text, '', '引用', ...references]).join('\n');
     const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
     const link = create('a');
     link.href = url;
@@ -631,11 +665,44 @@ async function readEvents(stream, receive) {
     }
 }
 
+function appendDraft(turn, fragment) {
+    if (!turn.streamDraft) return;
+    turn.pendingDraft += fragment;
+    if (!('draft' in turn.status.dataset)) {
+        turn.status.dataset.draft = '';
+        turn.status.textContent = '草稿待校验';
+    }
+    if (turn.draftFrame !== null) return;
+    turn.draftFrame = requestAnimationFrame(() => {
+        turn.draftFrame = null;
+        if (turn.final || !turn.row.isConnected) return;
+        const followThread = ui.thread.scrollHeight - ui.thread.scrollTop - ui.thread.clientHeight < 130;
+        if (turn.draftNode) {
+            turn.draftNode.appendData(turn.pendingDraft);
+        } else {
+            turn.draftNode = document.createTextNode(turn.pendingDraft);
+            turn.content.replaceChildren(turn.draftNode);
+        }
+        turn.pendingDraft = '';
+        if (followThread) ui.thread.scrollTop = ui.thread.scrollHeight;
+    });
+}
+
+function clearDraftRender(turn) {
+    if (turn.draftFrame !== null) cancelAnimationFrame(turn.draftFrame);
+    turn.draftFrame = null;
+    turn.pendingDraft = '';
+    turn.draftNode = null;
+    delete turn.status.dataset.draft;
+}
+
 function finishTurn(turn, outcome, label) {
+    clearDraftRender(turn);
     turn.final = true;
     turn.status.dataset.outcome = outcome;
     turn.status.textContent = label;
     turn.evidenceButton.hidden = turn.sources.length === 0;
+    if (turn.followupButton) turn.followupButton.hidden = !['answered', 'excerpt'].includes(outcome);
     turn.exportButton.hidden = outcome !== 'matched'
         && (!['answered', 'excerpt'].includes(outcome) || turn.cited.length === 0);
     showAnswer(turn);
@@ -663,17 +730,20 @@ function handleEvent(turn, event, data) {
             setEvidence(turn);
             break;
         case 'token':
-            turn.text += data.text;
-            showAnswer(turn);
-            if (ui.thread.scrollHeight - ui.thread.scrollTop - ui.thread.clientHeight < 130) {
-                ui.thread.scrollTop = ui.thread.scrollHeight;
-            }
+            appendDraft(turn, data.text);
             break;
         case 'replace':
+            if ('draft' in turn.status.dataset) turn.status.textContent = '正在核对';
+            clearDraftRender(turn);
             turn.text = data.text;
             showAnswer(turn);
             break;
         case 'done':
+            if (turn.mode === 'answer' && !turn.text) {
+                turn.text = '连接结束前未收到校验结果，请重试。';
+                finishTurn(turn, 'failure', '问答未完成');
+                break;
+            }
             turn.cited = data.cited;
             if (turn.pager) turn.pager.nextCursor = data.nextCursor ?? null;
             finishTurn(turn, data.outcome, turnLabel(turn, data.outcome));
@@ -687,7 +757,11 @@ function handleEvent(turn, event, data) {
 }
 
 function requestTurn(turn, cursor, signal) {
-    const body = JSON.stringify({ question: turn.question, documentIds: turn.documentIds, mode: turn.mode, cursor });
+    const body = JSON.stringify({
+        question: turn.question, documentIds: turn.documentIds, mode: turn.mode, cursor,
+        previousQuestions: turn.previousQuestions.length ? turn.previousQuestions : undefined,
+        streamDraft: turn.mode === 'answer' ? turn.streamDraft : undefined
+    });
     return requests(`/api/workspaces/${turn.workspace}/ask`, {
         method: 'POST', body, signal,
         headers: { ...csrfHeaders(), 'Content-Type': 'application/json', Accept: 'text/event-stream' }
@@ -699,9 +773,11 @@ async function ask(question) {
     if (!text || state.active || ui.question.disabled) return;
     const controller = new AbortController();
     const mode = ui.mode.value;
-    const turn = appendTurn(text, mode);
+    const history = mode === 'answer' ? state.previousQuestions : [];
+    const turn = appendTurn(text, mode, history, mode === 'answer' && ui.draftPreview.checked);
     const run = { controller, turn };
     state.active = run;
+    setFollowup([]);
     ui.question.value = '';
     setEvidence(turn);
     updateComposer();
@@ -833,7 +909,14 @@ ui.file.addEventListener('change', () => {
     void uploadFiles(files);
 });
 ui.stop.addEventListener('click', () => state.active?.controller.abort());
-ui.mode.addEventListener('change', updateComposer);
+ui.mode.addEventListener('change', () => {
+    if (ui.mode.value !== 'answer') setFollowup([]);
+    updateComposer();
+});
+byId('clear-followup').addEventListener('click', () => {
+    setFollowup([]);
+    ui.question.focus();
+});
 ui.question.addEventListener('input', updateComposer);
 ui.question.addEventListener('keydown', event => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {

@@ -138,15 +138,32 @@ class WorkspaceSecurityTest {
                         .content(selection)).andExpect(status().isUnauthorized());
         mvc.perform(post("/api/workspaces/private/ask?owner=202").with(github(101)).with(csrf())
                         .contentType(MediaType.APPLICATION_JSON).content(selection)).andExpect(status().isOk());
-        verify(answers).stream("github-101", "有哪些规定？", List.of(first, second), Answers.Mode.SEARCH, null);
+        verify(answers).stream("github-101",
+                new Answers.Request("有哪些规定？", List.of(first, second), Answers.Mode.SEARCH, null, List.of(), true));
         mvc.perform(post("/api/workspaces/private/ask?owner=101").with(github(202)).with(csrf())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"question\":\"P1\",\"documentIds\":[\"" + first + "\"],\"mode\":\"exact\"}"))
                 .andExpect(status().isOk());
-        verify(answers).stream("github-202", "P1", List.of(first), Answers.Mode.EXACT, null);
+        verify(answers).stream("github-202",
+                new Answers.Request("P1", List.of(first), Answers.Mode.EXACT, null, List.of(), true));
         mvc.perform(post("/api/workspaces/demo/ask").with(csrf()).contentType(MediaType.APPLICATION_JSON)
                         .content("{\"question\":\"几点？\",\"documentId\":\"" + first + "\"}")).andExpect(status().isOk());
-        verify(answers).stream("demo", "几点？", List.of(first), Answers.Mode.ANSWER, null);
+        verify(answers).stream("demo",
+                new Answers.Request("几点？", List.of(first), Answers.Mode.ANSWER, null, List.of(), true));
+    }
+
+    @Test
+    void followupAndDraftPreferenceAreForwardedWithinTheAuthenticatedScope() throws Exception {
+        String id = "a".repeat(64);
+        mvc.perform(post("/api/workspaces/private/ask?owner=202").with(github(101)).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"question":" 那多久同步？ ","documentIds":["%s"],
+                                 "previousQuestions":[" P1 多久确认？ "],"streamDraft":false}
+                                """.formatted(id)))
+                .andExpect(status().isOk());
+        verify(answers).stream("github-101", new Answers.Request("那多久同步？", List.of(id),
+                Answers.Mode.ANSWER, null, List.of("P1 多久确认？"), false));
     }
 
     @Test
@@ -159,7 +176,12 @@ class WorkspaceSecurityTest {
                 "\"documentIds\":[" + ("\"" + id + "\",").repeat(30) + "\"" + id + "\"]",
                 "\"mode\":\"unknown\"",
                 "\"mode\":\"exact\",\"cursor\":\"invalid\"",
-                "\"mode\":\"search\",\"cursor\":\"4." + id + "\"");
+                "\"mode\":\"search\",\"cursor\":\"4." + id + "\"",
+                "\"previousQuestions\":[null]",
+                "\"previousQuestions\":[\" \"]",
+                "\"previousQuestions\":[\"one\",\"two\",\"three\"]",
+                "\"previousQuestions\":[\"" + "a".repeat(501) + "\"]",
+                "\"mode\":\"exact\",\"previousQuestions\":[\"P1 的时限？\"]");
         for (String arguments : invalid) {
             mvc.perform(post("/api/workspaces/demo/ask").with(csrf()).contentType(MediaType.APPLICATION_JSON)
                             .content("{\"question\":\"几点？\"," + arguments + "}"))

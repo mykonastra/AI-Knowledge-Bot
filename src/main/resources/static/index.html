@@ -86,6 +86,11 @@
         </div>
         <div class="composer-area">
             <form class="composer" id="ask-form">
+                <div class="followup-context" id="followup-context" hidden>
+                    <span class="followup-context-label">前文</span>
+                    <span class="followup-context-text" id="followup-context-text"></span>
+                    <button class="button small" id="clear-followup" type="button" aria-label="清除前文">清除</button>
+                </div>
                 <label class="visually-hidden" for="question">输入问题</label>
                 <textarea id="question" rows="2" maxlength="500" placeholder="输入你想核对的问题…" disabled></textarea>
                 <div class="composer-actions">
@@ -101,7 +106,13 @@
                     <button type="button" class="button outline" id="stop" hidden>停止生成</button>
                 </div>
             </form>
-            <div class="composer-caption"><span id="privacy-caption">文档与问答由本地服务处理</span><span>Enter 发送，Shift + Enter 换行</span></div>
+            <div class="composer-caption">
+                <span id="privacy-caption">文档与问答由本地服务处理</span>
+                <label class="draft-option" id="draft-option" title="显示模型生成中的未校验草稿">
+                    <input id="draft-preview" type="checkbox" disabled>预览草稿
+                </label>
+                <span class="keyboard-hint">Enter 发送，Shift + Enter 换行</span>
+            </div>
         </div>
     </main>
 
