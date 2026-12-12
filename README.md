@@ -14,6 +14,8 @@
 
 在另一个标签页上传或删除文档后，可用列表旁的 **刷新** 同步当前空间。如果上次勾选的文档已全部移除，先重新勾选文档，或点击 **检索全部文档** 确认范围。
 
+更新制度文件时，先上传新版并确认已收录，再在同名文件中按入库时间和原文区分版本，将旧版移入 **归档**。归档文档可在 **已归档** 中查看或恢复，在恢复前不参与问答和检索。
+
 在 **仅搜原文** 中单独输入 `P1` 或 `ERR-302` 这类完整编号时，系统优先查正文索引，直接标出命中的编号。正文没有命中时，仍可通过语义检索查找相关章节。
 
 点击命中可打开原文所在页，阅读器会保留该处高亮。展开长文档后，可以在 **跳至片段** 输入段号直接定位。遇到暂时读取失败，界面保留正在看的片段，并提供 **重试读取**。
@@ -102,6 +104,13 @@ docker compose ps
 
 </details>
 
+<details>
+<summary>查看同名文档更新与旧版归档</summary>
+
+![旧规程已出现在归档列表，精确查找仅展示新版 45 分钟时限](docs/images/document-archive.png)
+
+</details>
+
 ## 问答是怎样生成的
 
 ```mermaid
@@ -121,6 +130,7 @@ flowchart LR
 | 环节 | 实现 |
 | --- | --- |
 | 文档入库 | Markdown 按标题切片并保留代码块边界。PDF 保留原页码，TXT 按文本切片。Word 读取正文、内置标题和表格文字，按小节引用。每份文档一次写入向量库，相同空间内重复上传同名同内容文件会复用原索引。 [WordprocessingML 文档结构](https://learn.microsoft.com/en-us/office/open-xml/word/structure-of-a-wordprocessingml-document) |
+| 可恢复归档 | 归档和恢复通过 Chroma 按片段 ID 更新检索范围。原文、片段 ID 和向量随文档保留。归档文档只能通过当前账号的归档接口访问，改变归档状态会让旧的精确查找游标失效。 [Chroma 更新记录](https://docs.trychroma.com/reference/chroma-api/record/update-records) |
 | 私有检索 | 服务端以 GitHub 数字用户 ID 确定空间，查询、列举、阅读与删除均带空间过滤。联合检索用文档 ID 限定范围，并复核 Chroma 返回的归属。公开样例空间只读。 [Chroma 元数据筛选](https://docs.trychroma.com/docs/querying-collections/metadata-filtering) |
 | 追问 | 用户选择承接的问答后，最多携带两个前文问题来补全省略的主题。当前问题明确指定编号时优先检索该编号。生成所引用的证据来自本轮检索。 |
 | 带依据的回答 | 语义检索使用余弦相似度筛选。遇到 P1、ERR-301 或 v1.2.0 这类编号时，先从候选片段或正文索引核对编号。多个编号共享的正文候选被填满时，最多单独补查 4 个尚未找到的编号。所选范围缺少编号依据时直接提示资料不足。应用校验引用编号、数字、重复周期及可识别的时限方向，发现改写冲突时显示原文摘录。 |
@@ -134,7 +144,7 @@ flowchart LR
 
 1. 在 [GitHub 的 Developer settings](https://github.com/settings/developers) 新建 OAuth App。本机的主页为 `http://localhost:8080`，回调为 `http://localhost:8080/login/oauth2/code/github`。
 2. 从 `.env.example` 创建 `.env`，设置 `KB_OAUTH_ENABLED=true`、`GITHUB_OAUTH_CLIENT_ID` 和 `GITHUB_OAUTH_CLIENT_SECRET`，并在 `KB_ALLOWED_GITHUB_IDS` 填入逗号分隔的 GitHub 数字 ID。可在浏览器访问 `https://api.github.com/users/USERNAME`，将 `USERNAME` 替换为实际用户名后查看 `id`。
-3. 执行 `docker compose up -d`，用获准账号登录并进入 **私有空间**。支持批量选择 UTF-8 `.md`、`.txt`、Word `.docx` 和含文本层的 `.pdf`。一次最多选 30 份，每份最多 6 MB、72,000 个可提取字符，每空间最多收录 30 份。扫描 PDF 需先做文字识别。
+3. 执行 `docker compose up -d`，用获准账号登录并进入 **私有空间**。支持批量选择 UTF-8 `.md`、`.txt`、Word `.docx` 和含文本层的 `.pdf`。一次最多选 30 份，每份最多 6 MB、72,000 个可提取字符，每空间最多收录 30 份，含已归档文档。扫描 PDF 需先做文字识别。
 
 上传中可点 **暂停后续**，等当前文件处理完再暂停。**继续与重试** 只提交未处理或暂时失败的文件。遇到格式或大小错误，按文件提示修正后重新选择。同一空间重传同名且内容相同的文件会复用已有索引，模型忙时也可以取回这条收录记录。
 
@@ -213,6 +223,8 @@ v1.9.0 使用模拟 OAuth 和实际 Chroma 验证了文档列表的条件请求�
 
 v2.0.0 使用模拟 OAuth、实际 Chroma 与 Ollama 复测了 Word 上传、表格检索、引用问答和会话导出。用本地 Caddy HTTPS 访问演示，固定评估的 9 项全部通过。备份演练将索引恢复到独立 Chroma 卷，恢复后的 Word 片段与原索引一致，正文检索和空间过滤结果也已核对。
 
+v2.1.0 用同名旧版和新版规程复测归档。两个版本各命中 5 段。归档旧版后，精确查找只命中新版的 5 段。恢复后再次命中 10 段，旧版原文与向量保持一致。旧游标及其他账号读取归档原文的请求均被拒绝。桌面和 390、320 像素浏览器验证了归档、预览与恢复。
+
 服务在启动 SSE 异步处理前写入安全响应头。每轮 8 个并发请求、共 1,040 个请求的本地复测中，修复前有 7 个响应头无法解析，修复后全部收到合法的 HTTP 响应。 [Spring Security HeaderWriterFilter](https://docs.spring.io/spring-security/site/docs/current/api/org/springframework/security/web/header/HeaderWriterFilter.html)
 
 | 接口 | 用途 |
@@ -222,7 +234,11 @@ v2.0.0 使用模拟 OAuth、实际 Chroma 与 Ollama 复测了 Word 上传、表
 | `GET /api/workspaces/{demo\|private}/documents` | 列出当前空间的文档，客户端可用响应的 `ETag` 发送 `If-None-Match` |
 | `GET /api/workspaces/{demo\|private}/documents/{id}/content` | 传入 `?part=55` 读取该片段所在页，省略 `part` 返回完整索引段落 |
 | `POST /api/workspaces/private/documents` | 上传文档，multipart 字段为 `file`。同一空间重传同名同内容文件时返回已收录记录 |
-| `DELETE /api/workspaces/private/documents/{id}` | 删除当前账号的文档索引 |
+| `GET /api/workspaces/private/documents/archived` | 列出当前账号的归档文档 |
+| `GET /api/workspaces/private/documents/archived/{id}/content` | 读取已归档文档，可用 `part` 定位片段 |
+| `PUT /api/workspaces/private/documents/{id}/archive` | 将当前账号的文档移入归档 |
+| `DELETE /api/workspaces/private/documents/{id}/archive` | 恢复归档文档的检索资格 |
+| `DELETE /api/workspaces/private/documents/{id}` | 永久删除当前账号的文档索引 |
 | `POST /api/workspaces/{demo\|private}/ask` | 接收问题、文档范围与查询方式，返回 SSE |
 
 `question` 接收 1–500 个字符，`documentIds` 接收最多 30 个文档 ID。省略范围或传空数组会检索全部文档。已有调用可继续传单个 `documentId`。`mode` 默认是 `answer`，`search` 对应仅搜原文，`exact` 对应精确查找。精确查找返回的 `sources[].match` 是原文首处命中的 UTF-16 起止位置，起点包含，终点排除。

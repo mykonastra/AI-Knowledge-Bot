@@ -67,6 +67,55 @@ class DocumentLibraryTest {
     }
 
     @Test
+    void archiveAndRestoreCanBeRetriedWhileInferenceIsBusy() {
+        String workspace = "github-101";
+        String archive = "archive/github-101";
+        var document = new ChromaStore.IndexedDocument("doc", "手册.md", 3, 16, "now");
+        when(store.documents(workspace, "doc", 1)).thenReturn(List.of(document), List.of(), List.of(document));
+        when(store.documents(archive, "doc", 1)).thenReturn(List.of(document), List.of(document), List.of());
+
+        gate.run(() -> {
+            library.setArchived(workspace, "doc", true);
+            library.setArchived(workspace, "doc", true);
+            library.setArchived(workspace, "doc", false);
+            library.setArchived(workspace, "doc", false);
+            return null;
+        });
+
+        verify(store).moveDocument(workspace, archive, document);
+        verify(store).moveDocument(workspace, workspace, document);
+        verifyNoInteractions(embeddings);
+    }
+
+    @Test
+    void archivedDocumentsCountTowardTheWorkspaceLimit() {
+        when(store.documentCount("github-101", "archive/github-101", DocumentLibrary.DOCUMENT_LIMIT))
+                .thenReturn(DocumentLibrary.DOCUMENT_LIMIT);
+
+        assertThatThrownBy(() -> library.add("github-101", "手册.md", "文档内容。".getBytes(StandardCharsets.UTF_8)))
+                .isInstanceOfSatisfying(ApiProblem.class,
+                        error -> assertThat(error.status()).isEqualTo(HttpStatus.CONFLICT))
+                .hasMessageContaining("含已归档文档");
+        verifyNoInteractions(embeddings);
+    }
+
+    @Test
+    void deletingAnArchivedDocumentUsesTheOwnersArchive() {
+        String archive = "archive/github-101";
+        when(store.documents(archive, "doc", 1))
+                .thenReturn(List.of(new ChromaStore.IndexedDocument("doc", "手册.md", 1, 16, "now")));
+
+        library.remove("github-101", "doc");
+
+        verify(store).delete(archive, "doc");
+        assertThatThrownBy(() -> library.remove("github-202", "doc"))
+                .isInstanceOfSatisfying(ApiProblem.class,
+                        error -> assertThat(error.status()).isEqualTo(HttpStatus.NOT_FOUND));
+        verify(store, never()).delete("archive/github-202", "doc");
+        verifyNoInteractions(embeddings);
+    }
+
+    @Test
     void storingAnIndexReleasesTheModelSlotAndStillSerializesOtherWrites() {
         when(embeddings.embed(anyList())).thenReturn(List.of(new float[]{1f}));
         doAnswer(invocation -> {

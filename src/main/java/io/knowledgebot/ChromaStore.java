@@ -6,6 +6,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HexFormat;
@@ -58,6 +59,12 @@ final class ChromaStore {
             }
         }
         return documents;
+    }
+
+    int documentCount(String workspace, String archive, int limit) {
+        var workspaces = Map.of("workspace", Map.of("$in", List.of(workspace, archive)));
+        var filter = Map.of("$and", List.of(workspaces, Map.of("part", 1)));
+        return postToCollection("/get", Map.of("where", filter, "limit", limit, "include", List.of())).path("ids").size();
     }
 
     boolean hasDocuments(String workspace, List<String> documentIds) {
@@ -164,6 +171,15 @@ final class ChromaStore {
 
     void delete(String workspace, String docId) {
         update(workspace, "/delete", Map.of("where", scope(workspace, docId)));
+    }
+
+    void moveDocument(String workspace, String destination, IndexedDocument document) {
+        if (document.chunks() < 1 || document.chunks() > DocumentParser.MAX_CHUNKS) {
+            throw new ApiProblem(HttpStatus.CONFLICT, "文档索引的片段数量无效，请重新收录文档。");
+        }
+        var ids = IntStream.rangeClosed(1, document.chunks()).mapToObj(part -> passageId(document.id(), part)).toList();
+        var metadata = Collections.nCopies(ids.size(), Map.of("workspace", destination));
+        update(workspace, "/update", Map.of("ids", ids, "metadatas", metadata));
     }
 
     String indexVersion(String workspace) {

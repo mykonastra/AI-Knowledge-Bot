@@ -79,6 +79,8 @@ h1, h2, p { margin: 0; }
 .document-item:hover, .document-item.active { background: #e8edf7; }
 .document-select { text-align: left; font-size: 12px; border: 0; background: transparent; display: flex; align-items: center; gap: 8px; padding: 8px; flex: 1; min-width: 0; }
 .document-select .file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.document-caption { display: grid; min-width: 0; }
+.document-indexed-at { color: var(--muted); font-size: 10px; margin-top: 2px; }
 .document-select[aria-pressed="true"], .document-item.active .document-select { font-weight: 700; color: var(--deep); }
 label.document-select { cursor: pointer; }
 .document-checkbox { flex: 0 0 auto; width: 14px; height: 14px; margin: 0; accent-color: var(--blue); cursor: pointer; }
@@ -87,6 +89,10 @@ label.document-select { cursor: pointer; }
 .document-delete:hover { color: var(--red); background: #f9e7e7; }
 .document-preview { padding: 5px 7px; border: 0; border-radius: 5px; background: transparent; color: var(--muted); line-height: 1; }
 .document-preview:hover { color: var(--blue); background: var(--blue-wash); }
+.document-lifecycle { flex: 0 0 auto; font-size: 11px; white-space: nowrap; }
+.document-archive { margin: 14px 0 0; padding: 10px 0 0; border-top: 1px solid var(--line); }
+.document-archive summary { width: fit-content; padding: 4px 8px; font-size: 12px; color: var(--deep); cursor: pointer; }
+.document-archive .document-list { margin-top: 5px; }
 .upload-errors { margin: 6px 8px; padding-left: 18px; font-size: 12px; color: var(--red); overflow-wrap: anywhere; }
 .upload-errors:empty { display: none; }
 .upload-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 8px 0; }

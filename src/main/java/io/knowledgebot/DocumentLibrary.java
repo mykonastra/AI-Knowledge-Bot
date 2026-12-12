@@ -55,9 +55,13 @@ final class DocumentLibrary implements ApplicationRunner {
                 .sorted(Comparator.comparing(ChromaStore.IndexedDocument::title)).toList();
     }
 
+    List<ChromaStore.IndexedDocument> archived(String workspace) {
+        return list(archiveWorkspace(workspace));
+    }
+
     ChromaStore.DocumentContent content(String workspace, String docId) {
         return store.content(workspace, docId)
-                .orElseThrow(() -> new ApiProblem(HttpStatus.NOT_FOUND, "当前空间中找不到此文档。"));
+                .orElseThrow(DocumentLibrary::notFound);
     }
 
     ChromaStore.DocumentContent contentPage(String workspace, String docId, int part) {
@@ -65,6 +69,11 @@ final class DocumentLibrary implements ApplicationRunner {
         return store.contentPage(workspace, docId, first, Math.min(first + READER_PAGE_SIZE - 1, DocumentParser.MAX_CHUNKS))
                 .filter(content -> content.passages().stream().anyMatch(passage -> passage.part() == part))
                 .orElseThrow(() -> new ApiProblem(HttpStatus.NOT_FOUND, "当前文档中找不到此片段。"));
+    }
+
+    ChromaStore.DocumentContent archivedContent(String workspace, String docId, Integer part) {
+        String archive = archiveWorkspace(workspace);
+        return part == null ? content(archive, docId) : contentPage(archive, docId, part);
     }
 
     ChromaStore.IndexedDocument add(String workspace, String originalName, byte[] bytes) {
@@ -87,8 +96,12 @@ final class DocumentLibrary implements ApplicationRunner {
         if (!existing.isEmpty()) {
             return existing.getFirst();
         }
-        if (store.documents(workspace, null, DOCUMENT_LIMIT).size() == DOCUMENT_LIMIT) {
-            throw new ApiProblem(HttpStatus.CONFLICT, "此空间最多收录 30 份文档，请先删除不再使用的文档。");
+        String archive = archiveWorkspace(workspace);
+        if (!store.documents(archive, docId, 1).isEmpty()) {
+            throw new ApiProblem(HttpStatus.CONFLICT, "这份文档已归档，可从归档列表恢复。");
+        }
+        if (store.documentCount(workspace, archive, DOCUMENT_LIMIT) >= DOCUMENT_LIMIT) {
+            throw new ApiProblem(HttpStatus.CONFLICT, "此空间最多收录 30 份文档，含已归档文档。请先删除不再使用的文档。");
         }
         var passages = parser.parse(title, bytes);
         var vectors = inference.run(() -> embed(title, passages));
@@ -122,18 +135,49 @@ final class DocumentLibrary implements ApplicationRunner {
         return inputs.stream().map(vectors::get).toList();
     }
 
+    void setArchived(String workspace, String docId, boolean archived) {
+        if (!writes.tryAcquire()) {
+            throw indexBusy();
+        }
+        try {
+            String archive = archiveWorkspace(workspace);
+            String source = archived ? workspace : archive;
+            String destination = archived ? archive : workspace;
+            var documents = store.documents(source, docId, 1);
+            if (!documents.isEmpty()) {
+                store.moveDocument(workspace, destination, documents.getFirst());
+            } else if (store.documents(destination, docId, 1).isEmpty()) {
+                throw notFound();
+            }
+        } finally {
+            writes.release();
+        }
+    }
+
     void remove(String workspace, String docId) {
         if (!writes.tryAcquire()) {
             throw indexBusy();
         }
         try {
-            if (store.documents(workspace, docId, 1).isEmpty()) {
-                throw new ApiProblem(HttpStatus.NOT_FOUND, "当前空间中找不到此文档。");
+            String location = workspace;
+            if (store.documents(location, docId, 1).isEmpty()) {
+                location = archiveWorkspace(workspace);
+                if (store.documents(location, docId, 1).isEmpty()) {
+                    throw notFound();
+                }
             }
-            store.delete(workspace, docId);
+            store.delete(location, docId);
         } finally {
             writes.release();
         }
+    }
+
+    private static String archiveWorkspace(String workspace) {
+        return "archive/" + workspace;
+    }
+
+    private static ApiProblem notFound() {
+        return new ApiProblem(HttpStatus.NOT_FOUND, "当前空间中找不到此文档。");
     }
 
     private static ApiProblem indexBusy() {

@@ -34,6 +34,7 @@ import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
@@ -132,6 +133,18 @@ final class KnowledgeController {
         return part == null ? library.content(workspace, id) : library.contentPage(workspace, id, part);
     }
 
+    @GetMapping(PRIVATE_DOCUMENT_PATH + "/archived")
+    List<ChromaStore.IndexedDocument> archived(Authentication authentication) {
+        return library.archived(access.workspace("private", authentication));
+    }
+
+    @GetMapping(PRIVATE_DOCUMENT_PATH + "/archived/{id}/content")
+    ChromaStore.DocumentContent archivedContent(@PathVariable @Pattern(regexp = DOCUMENT_ID) String id,
+                                               @RequestParam(required = false) @Min(1) @Max(DocumentParser.MAX_CHUNKS) Integer part,
+                                               Authentication authentication) {
+        return library.archivedContent(access.workspace("private", authentication), id, part);
+    }
+
     @PostMapping(path = PRIVATE_DOCUMENT_PATH, consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     ChromaStore.IndexedDocument upload(@RequestParam("file") MultipartFile file, Authentication authentication) throws IOException {
         String workspace = access.workspace("private", authentication);
@@ -145,6 +158,18 @@ final class KnowledgeController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     void delete(@PathVariable @Pattern(regexp = DOCUMENT_ID) String id, Authentication authentication) {
         library.remove(access.workspace("private", authentication), id);
+    }
+
+    @PutMapping(PRIVATE_DOCUMENT_PATH + "/{id}/archive")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void archive(@PathVariable @Pattern(regexp = DOCUMENT_ID) String id, Authentication authentication) {
+        library.setArchived(access.workspace("private", authentication), id, true);
+    }
+
+    @DeleteMapping(PRIVATE_DOCUMENT_PATH + "/{id}/archive")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void restore(@PathVariable @Pattern(regexp = DOCUMENT_ID) String id, Authentication authentication) {
+        library.setArchived(access.workspace("private", authentication), id, false);
     }
 
     @PostMapping(path = "/api/workspaces/{scope}/ask", consumes = MediaType.APPLICATION_JSON_VALUE,

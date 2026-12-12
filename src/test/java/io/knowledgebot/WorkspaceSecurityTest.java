@@ -33,6 +33,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -138,6 +139,24 @@ class WorkspaceSecurityTest {
         verify(library, never()).remove(anyString(), anyString());
         mvc.perform(delete("/api/workspaces/private/documents/{id}", id).with(github(101)).with(csrf())).andExpect(status().isNoContent());
         verify(library).remove("github-101", id);
+    }
+
+    @Test
+    void archivingAndRestoringRequireCsrfAndUseTheAuthenticatedAccount() throws Exception {
+        String id = "a".repeat(64);
+        String path = "/api/workspaces/private/documents/{id}/archive";
+        mvc.perform(put(path, id).with(github(101))).andExpect(status().isForbidden());
+        mvc.perform(delete(path, id).with(github(101))).andExpect(status().isForbidden());
+        mvc.perform(put(path, id).with(csrf()).with(github(303))).andExpect(status().isForbidden());
+        verifyNoInteractions(library);
+
+        mvc.perform(put(path + "?owner=202", id).with(csrf()).with(github(101)))
+                .andExpect(status().isNoContent());
+        mvc.perform(delete(path + "?owner=101", id).with(csrf()).with(github(202)))
+                .andExpect(status().isNoContent());
+        verify(library).setArchived("github-101", id, true);
+        verify(library).setArchived("github-202", id, false);
+        mvc.perform(get("/api/workspaces/private/documents/archived")).andExpect(status().isUnauthorized());
     }
 
     @Test

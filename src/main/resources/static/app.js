@@ -11,6 +11,7 @@ const ui = {
     libraryStatus: byId('library-status'), reachability: byId('reachability'),
     filter: byId('document-filter'), uploadErrors: byId('upload-errors'),
     uploadActions: byId('upload-actions'), resumeUploads: byId('resume-uploads'), pauseUploads: byId('pause-uploads'),
+    archivePanel: byId('document-archive'), archiveList: byId('archive-list'), archiveStatus: byId('archive-status'),
     references: byId('reference-panel'), reader: byId('document-reader'),
     readerTitle: byId('reader-title'), readerStatus: byId('reader-status'), readerParts: byId('reader-parts'),
     readerNav: byId('reader-nav'), readerPrevious: byId('reader-previous'), readerNext: byId('reader-next'),
@@ -20,8 +21,9 @@ const ui = {
 const state = {
     session: null, scope: null, documentIds: new Set(), documents: [], turns: [], active: null,
     sourceTurn: null, reader: null, loading: false, writing: false, listVersion: 0, listTag: null,
-    selectionRequired: false, previousQuestions: [], uploadBatch: null
+    selectionRequired: false, previousQuestions: [], uploadBatch: null, archiveVersion: 0
 };
+const indexingDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' });
 
 function create(tag, className, text) {
     const node = document.createElement(tag);
@@ -172,6 +174,7 @@ function renderLibrary(redrawDocuments = true) {
     byId('demo-tab').setAttribute('aria-pressed', String(state.scope === 'demo'));
     byId('private-tab').setAttribute('aria-pressed', String(state.scope === 'private'));
     ui.upload.hidden = state.scope !== 'private' || !state.session?.privateAccess;
+    ui.archivePanel.hidden = ui.upload.hidden;
     ui.refreshLibrary.hidden = !visibleScope();
     ui.count.textContent = visibleScope() && !state.loading ? String(state.documents.length) : '';
     const hint = byId('library-hint');
@@ -202,7 +205,9 @@ function renderDocuments() {
         all.append(reset);
         ui.list.append(all);
     }
-    for (const doc of filtered) ui.list.append(documentRow(doc));
+    const names = new Map();
+    for (const doc of state.documents) names.set(doc.title, (names.get(doc.title) ?? 0) + 1);
+    for (const doc of filtered) ui.list.append(documentRow(doc, { showDate: names.get(doc.title) > 1 }));
     byId('document-empty').hidden = !query || filtered.length > 0;
     renderSelection();
 }
@@ -222,32 +227,46 @@ function renderSelection() {
     updateComposer();
 }
 
-function documentRow(doc) {
+function documentRow(doc, { archived = false, showDate = false } = {}) {
     const row = create('li', 'document-item');
-    const label = create('label', 'document-select');
-    const checkbox = create('input', 'document-checkbox');
-    checkbox.type = 'checkbox';
-    checkbox.value = doc.id;
-    checkbox.addEventListener('change', () => {
-        if (checkbox.checked) state.documentIds.add(doc.id);
-        else state.documentIds.delete(doc.id);
-        state.selectionRequired = false;
-        renderSelection();
-    });
+    const label = create(archived ? 'span' : 'label', 'document-select');
+    if (!archived) {
+        const checkbox = create('input', 'document-checkbox');
+        checkbox.type = 'checkbox';
+        checkbox.value = doc.id;
+        checkbox.addEventListener('change', () => {
+            if (checkbox.checked) state.documentIds.add(doc.id);
+            else state.documentIds.delete(doc.id);
+            state.selectionRequired = false;
+            renderSelection();
+        });
+        label.append(checkbox);
+    }
+    const caption = create('span', 'document-caption');
+    caption.append(create('span', 'file-name', doc.title));
+    const timestamp = new Date(doc.indexedAt);
+    if ((archived || showDate) && Number.isFinite(timestamp.getTime())) {
+        caption.append(create('span', 'document-indexed-at', indexingDate.format(timestamp)));
+    }
     label.title = `${doc.title}（${doc.chunks} 段）`;
-    label.append(checkbox, create('span', 'file-name', doc.title));
+    label.append(caption);
     const preview = create('button', 'document-preview', '≡');
     preview.type = 'button';
-    preview.setAttribute('aria-label', `查看文档 ${doc.title}`);
+    preview.setAttribute('aria-label', `${archived ? '查看归档' : '查看文档'} ${doc.title}`);
     preview.title = '查看文档';
-    preview.addEventListener('click', () => void openReader(doc.id, doc.title, null, preview));
+    preview.addEventListener('click', () => void openReader(doc.id, doc.title, null, preview, { archived }));
     row.append(label, preview);
     if (state.scope === 'private') {
+        const actionLabel = archived ? '恢复' : '归档';
+        const action = create('button', 'document-preview document-lifecycle', actionLabel);
+        action.type = 'button';
+        action.setAttribute('aria-label', `${actionLabel} ${doc.title}`);
+        action.addEventListener('click', () => void changeArchive(doc, !archived));
         const remove = create('button', 'document-delete', '×');
         remove.type = 'button';
-        remove.setAttribute('aria-label', `删除 ${doc.title}`);
+        remove.setAttribute('aria-label', `${archived ? '删除归档' : '删除'} ${doc.title}`);
         remove.addEventListener('click', () => confirmDelete(doc));
-        row.append(remove);
+        row.append(action, remove);
     }
     return row;
 }
@@ -258,7 +277,37 @@ function applyDocumentList(documents) {
     if (state.documentIds.size && !kept.size) state.selectionRequired = true;
     state.documentIds = kept;
     state.documents = documents;
-    if (state.reader && !ids.has(state.reader.id)) closeReader();
+    if (state.reader && !state.reader.archived && !ids.has(state.reader.id)) closeReader();
+}
+
+function clearArchive() {
+    state.archiveVersion++;
+    ui.archivePanel.open = false;
+    ui.archiveStatus.textContent = '';
+    ui.archiveList.replaceChildren();
+}
+
+async function loadArchivedDocuments() {
+    if (state.scope !== 'private' || !state.session?.privateAccess || !ui.archivePanel.open) return;
+    const version = ++state.archiveVersion;
+    ui.archiveStatus.dataset.error = 'false';
+    ui.archiveStatus.textContent = '正在读取归档…';
+    try {
+        const response = await requests(endpoint('documents/archived'));
+        const documents = await response.json();
+        if (version !== state.archiveVersion) return;
+        ui.archiveList.replaceChildren(...documents.map(doc => documentRow(doc, { archived: true })));
+        ui.archiveStatus.textContent = documents.length ? '' : '暂无归档文档。';
+        if (state.reader?.archived && !documents.some(doc => doc.id === state.reader.id)) closeReader();
+    } catch (error) {
+        if (version !== state.archiveVersion) return;
+        if (error.status === 401 || error.status === 403) {
+            ui.archiveList.replaceChildren();
+            if (state.reader?.archived) closeReader();
+        }
+        ui.archiveStatus.dataset.error = 'true';
+        ui.archiveStatus.textContent = error.message;
+    }
 }
 
 async function loadDocuments() {
@@ -290,6 +339,7 @@ async function loadDocuments() {
                 state.listTag = null;
                 state.selectionRequired = false;
                 state.uploadBatch = null;
+                clearArchive();
                 clearTurns();
                 redraw = true;
             }
@@ -302,6 +352,13 @@ async function loadDocuments() {
             renderLibrary(redraw);
         }
     }
+}
+
+async function refreshDocumentLists() {
+    const scope = state.scope;
+    const result = await loadDocuments();
+    if (result) await loadArchivedDocuments();
+    return state.scope === scope && result;
 }
 
 function clearTurns() {
@@ -324,6 +381,7 @@ function selectWorkspace(scope) {
     state.selectionRequired = false;
     state.documentIds.clear();
     state.documents = [];
+    clearArchive();
     ui.question.value = '';
     ui.filter.value = '';
     clearTurns();
@@ -519,7 +577,7 @@ function showAnswer(turn) {
             const item = create('li', 'lookup-result');
             const link = create('button', 'lookup-location', source.title);
             link.type = 'button';
-            link.addEventListener('click', () => void openReader(source.documentId, source.title, source.part, link, source));
+            link.addEventListener('click', () => void openReader(source.documentId, source.title, source.part, link, { source }));
             item.append(link, create('span', 'source-place', passageLocation(source)), sourceExcerpt(source));
             matches.append(item);
         }
@@ -580,7 +638,7 @@ function setEvidence(turn, requestedNumber, focus = false) {
         summary.append(create('span', 'source-number', String(source.number)), description);
         const locate = create('button', 'button small source-location', '在文档中定位');
         locate.type = 'button';
-        locate.addEventListener('click', () => void openReader(source.documentId, source.title, source.part, locate, source));
+        locate.addEventListener('click', () => void openReader(source.documentId, source.title, source.part, locate, { source }));
         detail.append(summary, sourceExcerpt(source), locate);
         ui.sources.append(detail);
         if (focus && opened === source.number) {
@@ -622,10 +680,10 @@ function closeReader(restoreFocus = false) {
     }
 }
 
-function openReader(id, title, part, origin, source = null) {
+function openReader(id, title, part, origin, { source = null, archived = false } = {}) {
     closeReader();
     const reader = {
-        id, origin, highlight: source?.match ? source : null, controller: null,
+        id, origin, archived, highlight: source?.match ? source : null, controller: null,
         previous: null, next: null, chunks: 0, summary: '', retry: null
     };
     state.reader = reader;
@@ -677,7 +735,8 @@ async function loadReaderPage(reader, part, locate = false) {
     updateReaderControls(reader);
     ui.readerStatus.textContent = '正在读取文档片段…';
     try {
-        const response = await requests(endpoint(`documents/${reader.id}/content?part=${part}`), { signal: controller.signal });
+        const collection = reader.archived ? 'documents/archived' : 'documents';
+        const response = await requests(endpoint(`${collection}/${reader.id}/content?part=${part}`), { signal: controller.signal });
         const { document: loaded, passages } = await response.json();
         if (state.reader !== reader || reader.controller !== controller) return;
         const first = passages[0].part;
@@ -934,7 +993,7 @@ async function writeDocument(work) {
     updateComposer();
     try {
         const result = await work();
-        const refreshed = result.refresh === false || await loadDocuments();
+        const refreshed = result.refresh === false || await refreshDocumentLists();
         libraryMessage(refreshed ? result.message : result.message + '列表刷新失败，请点击刷新重试。', result.error || !refreshed);
     } catch (error) {
         libraryMessage(error.message, true);
@@ -942,6 +1001,27 @@ async function writeDocument(work) {
         state.writing = false;
         updateComposer();
     }
+}
+
+async function changeArchive(doc, archived) {
+    if (!canWriteDocument()) {
+        libraryMessage('请等当前操作结束后再调整归档。', true);
+        return;
+    }
+    await writeDocument(async () => {
+        await requests(endpoint(`documents/${doc.id}/archive`), {
+            method: archived ? 'PUT' : 'DELETE', headers: csrfHeaders()
+        });
+        if (archived) {
+            state.listTag = null;
+            applyDocumentList(state.documents.filter(document => document.id !== doc.id));
+            clearTurns();
+            renderLibrary();
+        } else if (state.reader?.archived && state.reader.id === doc.id) {
+            closeReader();
+        }
+        return { message: archived ? '文档已归档。' : '文档已恢复到检索范围。' };
+    });
 }
 
 function confirmDelete(doc) {
@@ -1054,9 +1134,10 @@ ui.readerRetry.addEventListener('click', () => {
     if (reader?.retry) void loadReaderPage(reader, reader.retry.part, reader.retry.locate);
 });
 ui.filter.addEventListener('input', renderDocuments);
+ui.archivePanel.addEventListener('toggle', () => void loadArchivedDocuments());
 ui.refreshLibrary.addEventListener('click', async () => {
     if (ui.refreshLibrary.disabled) return;
-    const result = await loadDocuments();
+    const result = await refreshDocumentLists();
     if (result) libraryMessage(result === 'unchanged' ? '文档列表已是最新。' : '文档列表已刷新。');
 });
 byId('logout').addEventListener('click', async () => {
