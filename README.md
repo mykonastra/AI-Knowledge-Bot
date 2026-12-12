@@ -10,7 +10,7 @@
 
 上图来自本地运行。回答引用了《生产故障分级》中的 P1 响应小节，可以直接核对 **10 分钟内确认、每 30 分钟同步一次**的原文。
 
-左侧可勾选一份或多份文档，清空勾选后检索整个空间。输入框下方可在 **问答并引用** 和 **仅搜原文** 之间切换。原文模式直接展示命中的小节或页码，点击文件名可定位片段。两种模式都支持导出文本，私有空间还支持批量上传文件和按文件名筛选。
+左侧可勾选一份或多份文档，清空勾选后检索整个空间。输入框下方可选择 **问答并引用**、**仅搜原文** 或 **精确查找**。仅搜原文适合用自然语言描述线索。精确查找适合查故障编号、版本号和原句，忽略字母大小写，并在每段原文标出首处命中。结果可定位和导出，私有空间还支持批量上传和按文件名筛选。
 
 ## 运行起来
 
@@ -40,6 +40,13 @@ docker compose ps
 </details>
 
 <details>
+<summary>查看故障编号的精确查找</summary>
+
+![输入小写 p1，在生产故障分级文档中定位并标出 P1 的响应和复盘原文](docs/images/exact-search.png)
+
+</details>
+
+<details>
 <summary>查看引用如何定位到文档</summary>
 
 ![读者从引用跳到生产故障分级文档，高亮 P1 故障响应片段](docs/images/document-reader.png)
@@ -57,7 +64,7 @@ flowchart LR
     E -->|入库向量| C[(Chroma)]
     A -->|按空间查找问题向量| Q[短期向量缓存]
     Q -->|缓存未命中| E
-    A <-->|按空间及所选文档过滤，再检索相近片段| C
+    A <-->|按空间及文档过滤，检索向量或正文| C
     A <-->|仅问答模式提交问题与片段| M[Spring AI · Ollama 生成模型]
     A -->|SSE 状态、原文、增量与最终结果| U
 ```
@@ -66,8 +73,8 @@ flowchart LR
 | --- | --- |
 | 文档入库 | Markdown 按标题切片并保留代码块边界。PDF 一次扫描保留原页码，TXT 按文本切片。每份文档一次写入向量库，相同空间内重复上传同名同内容文件会复用原索引。 |
 | 私有检索 | 服务端以 GitHub 数字用户 ID 确定空间，查询、列举、阅读与删除均带空间过滤。联合检索用文档 ID 限定范围，并复核 Chroma 返回的归属。公开样例空间只读。 [Chroma 元数据筛选](https://docs.trychroma.com/docs/querying-collections/metadata-filtering) |
-| 带依据的回答 | 余弦相似度低于阈值的片段不进入模型。没有命中时直接返回资料不足。应用校验引用编号，并核对回复中阿拉伯数字和周期性时间限定。发现这两类改写风险时，显示原文摘录。 |
-| 原文检索 | 通过嵌入模型查找相关片段，返回标题、段落及对应页码或小节。本模式跳过生成模型。 |
+| 带依据的回答 | 语义检索使用余弦相似度筛选。遇到 P1、ERR-301 或 v1.2.0 这类编号时，先从候选片段或精确查找核对编号。所选范围缺少编号依据时直接提示资料不足。应用也校验引用编号、回答中的数字和周期性时间限定，发现改写风险时显示原文摘录。 |
+| 原文检索 | 仅搜原文通过嵌入模型匹配相关段落。精确查找直接读取 Chroma 的正文索引，按片段内的连续文字匹配，模型暂不可用时仍可查询已有索引。 [Chroma 全文检索](https://docs.trychroma.com/docs/querying-collections/full-text-search) |
 | 流式体验 | 使用 POST + SSE，先显示检索依据，再送回生成增量。连接空闲时发送注释心跳。用户可以停止当前任务、定位原文或导出本轮结果。 |
 
 默认用 `qwen3-embedding:0.6b` 计算嵌入，用 `qwen2.5:1.5b` 生成。文档文本、向量和问题由部署环境内的 Chroma 与 Ollama 处理。GitHub 用于身份验证。引用编号校验可减少无依据回答，语义正确性仍应通过原文核对。
@@ -80,17 +87,17 @@ flowchart LR
 
 ## 性能
 
-默认本地配置同时保留嵌入和生成模型。同一空间的重复问题可在 5 分钟内复用向量，内存缓存最多 64 条。缓存命中时省去一次存在性查询，仍从 Chroma 检索当前可访问的文档。SSE 草稿只解码新收到的文本，并在遇到跨帧转义或表情时等待字符完整。
+同一空间的重复问题可在 5 分钟内复用向量，缓存最多 64 条。缓存命中的语义检索和精确查找使用独立的读取并发额度，仍从 Chroma 检索当前可访问的文档。计算嵌入、生成回答和索引写入共用一个推理槽，读取最多并行 8 个。
 
-在 Windows 11、Docker Desktop 环境以 CPU 测试 v1.2.0。模型与问题向量预热后，每种模式顺序执行四轮，取从请求到 SSE 结束的中位数。
+在同一台 Windows 11、Docker Desktop 环境以 CPU 测试。每组先预热一次，再以 8 并发发出 40 批，共 320 个请求。P95 统计成功返回原文的请求。
 
-| 请求 | 仅搜原文 | 问答并引用 |
-| --- | ---: | ---: |
-| P1 故障响应 | 7.5 毫秒 | 4.13 秒 |
-| 常规发布窗口 | 7.5 毫秒 | 3.83 秒 |
-| 再问 P1 故障响应 | 8.0 毫秒 | 5.27 秒 |
+| 版本和模式 | 成功完成 | 繁忙提示 | 成功请求 P95 |
+| --- | ---: | ---: | ---: |
+| v1.2.0 仅搜原文 | 40 / 320 | 280 | 15 毫秒 |
+| v1.3.0 仅搜原文 | 320 / 320 | 0 | 24 毫秒 |
+| v1.3.0 精确查找 | 320 / 320 | 0 | 15 毫秒 |
 
-同轮完整问答在 9–20 毫秒内返回依据，主要耗时来自生成。模型与向量缓存未预热时需要加载模型和计算问题向量。单机配置一次处理一个推理或索引任务，繁忙时返回可重试提示。
+完整问答另有模型生成开销。语义检索的缓存未命中时会计算问题向量，推理槽繁忙时可重试。
 
 ## 验证
 
@@ -99,15 +106,17 @@ mvn -B -ntp verify
 node check/smoke.mjs http://localhost:8080
 node check/benchmark.mjs http://localhost:8080 4 answer
 node check/benchmark.mjs http://localhost:8080 4 search
+node check/lookup-load.mjs http://localhost:8080 40 8 search
+node check/lookup-load.mjs http://localhost:8080 40 8 exact
 ```
 
-Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、多文档过滤、阅读授权、文档解析、向量缓存隔离、SSE 分片、拒答、引用校验和存储重连。Node.js 20+ 的验收脚本需要启动完整服务。冒烟测试核对真实问答、原文模式和阅读接口，性能脚本记录检索依据、首字符和请求结束的时间。
+Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、多文档过滤、精确匹配、高亮位置、文档解析、缓存隔离、SSE 分片、拒答、引用校验和存储重连。Node.js 20+ 的验收脚本需启动完整服务。冒烟测试会用真实索引核对问题中的 P4 或 P10 是否被错误地当作 P1 回答，以及包含正则符号的输入是否按字面查找。
 
 服务在启动 SSE 异步处理前写入安全响应头。每轮 8 个并发请求、共 1,040 个请求的本地复测中，修复前有 7 个响应头无法解析，修复后全部收到合法的 HTTP 响应。 [Spring Security HeaderWriterFilter](https://docs.spring.io/spring-security/site/docs/current/api/org/springframework/security/web/header/HeaderWriterFilter.html)
 
 | 接口 | 用途 |
 | --- | --- |
-| `GET /healthz` | 检查 Chroma、Ollama 和模型是否就绪 |
+| `GET /healthz` | 检查 Chroma、Ollama 和模型是否就绪，可用 `indexReady` 字段判断索引可用性 |
 | `GET /api/session` | 获取空间、登录状态和 CSRF 信息 |
 | `GET /api/workspaces/{demo\|private}/documents` | 列出当前空间的文档 |
 | `GET /api/workspaces/{demo\|private}/documents/{id}/content` | 按顺序读取文档片段及页码或小节 |
@@ -115,7 +124,7 @@ Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、多文档过滤、阅读授权
 | `DELETE /api/workspaces/private/documents/{id}` | 删除当前账号的文档索引 |
 | `POST /api/workspaces/{demo\|private}/ask` | 接收问题、文档范围与查询方式，返回 SSE |
 
-`question` 接收 1–500 个字符，`documentIds` 接收最多 30 个文档 ID。省略范围或传空数组会检索全部文档。已有调用可继续传单个 `documentId`。`mode` 默认是 `answer`，可设为 `search` 返回原文。
+`question` 接收 1–500 个字符，`documentIds` 接收最多 30 个文档 ID。省略范围或传空数组会检索全部文档。已有调用可继续传单个 `documentId`。`mode` 默认是 `answer`，`search` 对应仅搜原文，`exact` 对应精确查找。精确查找返回的 `sources[].match` 是原文首处命中的 UTF-16 起止位置，起点包含，终点排除。
 
 SSE 事件包括 `status`、`sources`、`token`、`replace`、`done` 与 `failure`。`token` 携带生成中的正文增量，`replace` 用带引用的正文、原文摘录或拒答内容替换草稿。原文检索成功时发送 `sources` 与 `done`，其中 `done.outcome` 为 `matched`，`cited` 为空数组。写操作和 SSE 请求使用会话 Cookie 与 CSRF 请求头。
 

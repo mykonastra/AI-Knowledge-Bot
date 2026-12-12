@@ -2,6 +2,7 @@ package io.knowledgebot;
 
 import java.text.Normalizer;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -12,6 +13,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -36,12 +38,11 @@ final class Answers {
     static final String UNVERIFIED = "检索到了相关资料，但未能生成带有效引用的答案。请查看右侧原文，或换一种问法。";
     private static final String NO_MATCHES = "所选范围内没有找到相关原文。";
     private static final Pattern ANSWER_START = Pattern.compile("\"answer\"\\s*:\\s*\"");
-    private static final Pattern IDENTIFIER = Pattern.compile(
-            "(?<![a-z0-9])[a-z]+[-_]?\\d+[a-z0-9_-]*(?![a-z0-9])", Pattern.CASE_INSENSITIVE);
     private static final Pattern RECURRING_INTERVAL = Pattern.compile("每(?:隔)?([0-9]+(?:\\.[0-9]+)?(?:分钟|小时|秒|天|周|个月))");
     private static final Pattern NUMBER = Pattern.compile("[0-9]+(?:[.:][0-9]+)*(?:[%‰])?");
     private static final int MAX_SOURCES = 4;
     private static final int IDENTIFIER_CANDIDATES = 8;
+    private static final int EXACT_CANDIDATES = 16;
     private static final int MAX_DRAFT_LENGTH = 16_384;
     private static final Logger LOG = LoggerFactory.getLogger(Answers.class);
     private static final String SYSTEM = """
@@ -60,7 +61,11 @@ final class Answers {
     private final ObjectMapper json;
     private final KnowledgeSettings settings;
 
-    record Source(int number, String documentId, String title, String section, int page, int part, String excerpt) {}
+    enum Mode { ANSWER, SEARCH, EXACT }
+
+    record Source(int number, String documentId, String title, String section, int page, int part, String excerpt,
+                  @JsonInclude(JsonInclude.Include.NON_NULL) TextSearch.Range match) {}
+    private record Retrieval(List<Source> sources, Set<String> missingCodes) {}
     private record PromptSource(int number, String title, String section, String text) {}
     private record PromptInput(String question, List<PromptSource> sources) {}
 
@@ -74,17 +79,20 @@ final class Answers {
         this.settings = settings;
     }
 
-    Flux<ServerSentEvent<Object>> stream(String workspace, String question, List<String> documentIds, boolean searchOnly) {
-        Flux<ServerSentEvent<Object>> answerEvents = inference.stream(() -> Flux.concat(
+    Flux<ServerSentEvent<Object>> stream(String workspace, String question, List<String> documentIds, Mode mode) {
+        Flux<ServerSentEvent<Object>> answerEvents = Flux.concat(
                         Flux.just(event("status", Map.of("stage", "retrieving"))),
-                        Mono.fromCallable(() -> retrieve(workspace, question, documentIds))
+                        Mono.fromCallable(() -> inference.lookup(() -> mode == Mode.EXACT
+                                        ? new Retrieval(findOriginal(workspace, question, documentIds), Set.of())
+                                        : retrieve(workspace, question, documentIds)))
                                 .subscribeOn(Schedulers.boundedElastic())
-                                .flatMapMany(sources -> searchOnly ? search(sources) : answer(question, sources))))
+                                .flatMapMany(found -> mode == Mode.ANSWER ? answer(question, found) : search(found.sources())))
                 .onErrorResume(ApiProblem.class, error -> Flux.just(event("failure", Map.of("message", error.getMessage()))))
                 .onErrorResume(error -> {
                     // Keep question, excerpts and provider payloads out of the logs.
                     LOG.warn("Answer stream failed ({})", error.getClass().getSimpleName());
-                    return Flux.just(event("failure", Map.of("message", "暂时无法完成问答。请稍后重试。")));
+                    String task = mode == Mode.ANSWER ? "问答" : "检索";
+                    return Flux.just(event("failure", Map.of("message", "暂时无法完成" + task + "。请稍后重试。")));
                 });
         return answerEvents.publish(shared -> Flux.merge(shared, Flux.interval(Duration.ofSeconds(8))
                 .onBackpressureDrop()
@@ -92,26 +100,77 @@ final class Answers {
                 .takeUntilOther(shared.then(Mono.just(true)))));
     }
 
-    private List<Source> retrieve(String workspace, String question, List<String> documentIds) {
+    private List<Source> findOriginal(String workspace, String phrase, List<String> documentIds) {
+        TextSearch criterion = TextSearch.exact(phrase);
+        var hits = new ArrayList<Source>();
+        for (var match : store.findText(workspace, documentIds, criterion.storagePattern(), EXACT_CANDIDATES)) {
+            var range = criterion.firstIn(match.text());
+            if (range != null) {
+                hits.add(source(hits.size() + 1, match, range));
+                if (hits.size() == MAX_SOURCES) {
+                    break;
+                }
+            }
+        }
+        return List.copyOf(hits);
+    }
+
+    private Retrieval retrieve(String workspace, String question, List<String> documentIds) {
+        var requestedCodes = TextSearch.explicitCodes(question);
         var vector = embeddings.embedIfNeeded(workspace, question, () -> store.hasDocuments(workspace, documentIds));
         if (vector.isEmpty()) {
-            return List.of();
+            return new Retrieval(List.of(), requestedCodes);
         }
-        var identifiers = identifiers(question);
+        var identifiers = TextSearch.identifiers(question);
         int candidates = identifiers.isEmpty() ? MAX_SOURCES : IDENTIFIER_CANDIDATES;
         List<ChromaStore.Match> aboveThreshold = store.query(workspace, documentIds, vector.get(), candidates).stream()
                 .filter(match -> 1 - match.distance() >= settings.retrievalThreshold()).toList();
-        List<ChromaStore.Match> matches = relevantSections(question, identifiers, aboveThreshold).stream()
-                .limit(MAX_SOURCES).toList();
-        return IntStream.range(0, matches.size()).mapToObj(index -> {
-            var match = matches.get(index);
-            return new Source(index + 1, match.documentId(), match.title(), match.section(), match.page(), match.part(), match.text());
-        }).toList();
+        var candidatesByRelevance = relevantSections(question, identifiers, aboveThreshold);
+        if (requestedCodes.isEmpty()) {
+            return new Retrieval(numbered(candidatesByRelevance.stream().limit(MAX_SOURCES).toList()), Set.of());
+        }
+
+        var requiredCodes = new LinkedHashSet<>(requestedCodes);
+        var chosen = new ArrayList<ChromaStore.Match>(MAX_SOURCES);
+        coverCodes(candidatesByRelevance, requiredCodes, chosen);
+        if (!requiredCodes.isEmpty() && chosen.size() < MAX_SOURCES) {
+            // A relevant number may have ranked below the semantic similarity threshold.
+            var originals = store.findText(workspace, documentIds, TextSearch.anyCode(requiredCodes), EXACT_CANDIDATES);
+            coverCodes(originals, requiredCodes, chosen);
+        }
+        if (requiredCodes.isEmpty()) {
+            for (var match : candidatesByRelevance) {
+                if (chosen.size() == MAX_SOURCES) {
+                    break;
+                }
+                var sectionCodes = TextSearch.explicitCodes(match.section());
+                if ((sectionCodes.isEmpty() || sectionCodes.stream().anyMatch(requestedCodes::contains))
+                        && chosen.stream().noneMatch(existing ->
+                        existing.documentId().equals(match.documentId()) && existing.part() == match.part())) {
+                    chosen.add(match);
+                }
+            }
+        }
+        return new Retrieval(numbered(chosen), requiredCodes);
     }
 
-    private Set<String> identifiers(String question) {
-        return IDENTIFIER.matcher(question).results()
-                .map(result -> result.group().toLowerCase(Locale.ROOT)).collect(Collectors.toSet());
+    private void coverCodes(List<ChromaStore.Match> candidates, Set<String> missing, List<ChromaStore.Match> chosen) {
+        for (var match : candidates) {
+            if (missing.isEmpty() || chosen.size() == MAX_SOURCES) {
+                return;
+            }
+            if (missing.removeAll(TextSearch.explicitCodes(match.title() + "\n" + match.section() + "\n" + match.text()))) {
+                chosen.add(match);
+            }
+        }
+    }
+
+    private List<Source> numbered(List<ChromaStore.Match> matches) {
+        return IntStream.range(0, matches.size()).mapToObj(index -> source(index + 1, matches.get(index), null)).toList();
+    }
+
+    private Source source(int number, ChromaStore.Match match, TextSearch.Range range) {
+        return new Source(number, match.documentId(), match.title(), match.section(), match.page(), match.part(), match.text(), range);
     }
 
     private List<ChromaStore.Match> relevantSections(String question, Set<String> identifiers,
@@ -119,7 +178,7 @@ final class Answers {
         if (identifiers.isEmpty() || matches.size() < 2) {
             return matches;
         }
-        var exact = matches.stream().filter(match -> identifiers(match.section()).stream().anyMatch(identifiers::contains))
+        var exact = matches.stream().filter(match -> TextSearch.identifiers(match.section()).stream().anyMatch(identifiers::contains))
                 .collect(Collectors.toSet());
         var exactDocuments = exact.stream().map(ChromaStore.Match::documentId).collect(Collectors.toSet());
         String normalizedQuestion = question.toLowerCase(Locale.ROOT);
@@ -140,11 +199,20 @@ final class Answers {
                 : Flux.just(matchEvent, done("matched", Set.of()));
     }
 
-    private Flux<ServerSentEvent<Object>> answer(String question, List<Source> sources) {
+    private Flux<ServerSentEvent<Object>> answer(String question, Retrieval found) {
+        var sources = found.sources();
         var matchEvent = event("sources", sources);
+        if (!found.missingCodes().isEmpty()) {
+            String message = "所选范围内找不到编号 " + String.join("、", found.missingCodes()) + " 的依据。";
+            return Flux.just(matchEvent, event("replace", Map.of("text", message)), done("insufficient", Set.of()));
+        }
         if (sources.isEmpty()) {
             return Flux.just(matchEvent, event("replace", Map.of("text", NO_EVIDENCE)), done("insufficient", Set.of()));
         }
+        return Flux.concat(Flux.just(matchEvent), inference.stream(() -> generate(question, sources)));
+    }
+
+    private Flux<ServerSentEvent<Object>> generate(String question, List<Source> sources) {
         var requestSources = sources.stream().map(source -> new PromptSource(source.number(), source.title(),
                 source.section(), source.excerpt())).toList();
         String payload;
@@ -170,8 +238,8 @@ final class Answers {
                 .takeUntil(delta -> draft.complete())
                 .filter(delta -> !delta.isEmpty())
                 .map(delta -> event("token", Map.of("text", delta)));
-        return Flux.concat(Flux.just(matchEvent, event("status", Map.of("stage", "generating"))), tokens,
-                Flux.defer(() -> finish(draft.result(), sources)));
+        return Flux.concat(Flux.just(event("status", Map.of("stage", "generating"))), tokens,
+                Flux.defer(() -> finish(draft.result(), sources, TextSearch.explicitCodes(question))));
     }
 
     private Map<String, Object> answerSchema(int sourceCount) {
@@ -183,7 +251,7 @@ final class Answers {
                 "required", List.of("answer", "citations"), "additionalProperties", false);
     }
 
-    private Flux<ServerSentEvent<Object>> finish(JsonNode result, List<Source> sources) {
+    private Flux<ServerSentEvent<Object>> finish(JsonNode result, List<Source> sources, Set<String> requestedCodes) {
         if (result == null || !result.isObject()) {
             return unverified();
         }
@@ -209,14 +277,30 @@ final class Answers {
             cited.add(number);
         }
         List<Source> supportingSources = sources.stream().filter(source -> cited.contains(source.number())).toList();
-        if (introducesUnsupportedNumber(answer, supportingSources) || dropsRecurringInterval(answer, supportingSources)) {
-            String excerpts = supportingSources.stream().map(source -> source.excerpt() + "[" + source.number() + "]")
-                    .collect(Collectors.joining("\n\n"));
-            return Flux.just(event("replace", Map.of("text", excerpts)), done("excerpt", cited));
+        var supportedCodes = supportingSources.stream().flatMap(source -> sourceCodes(source).stream())
+                .collect(Collectors.toSet());
+        if (!supportedCodes.containsAll(requestedCodes)) {
+            return originalExcerpts(sources.stream().filter(source ->
+                    sourceCodes(source).stream().anyMatch(requestedCodes::contains)).toList());
+        }
+        if (!supportedCodes.containsAll(TextSearch.explicitCodes(answer)) || introducesUnsupportedNumber(answer, supportingSources)
+                || dropsRecurringInterval(answer, supportingSources)) {
+            return originalExcerpts(supportingSources);
         }
         StringBuilder rendered = new StringBuilder(answer);
         cited.forEach(number -> rendered.append('[').append(number).append(']'));
         return Flux.just(event("replace", Map.of("text", rendered.toString())), done("answered", cited));
+    }
+
+    private Set<String> sourceCodes(Source source) {
+        return TextSearch.explicitCodes(source.title() + "\n" + source.section() + "\n" + source.excerpt());
+    }
+
+    private Flux<ServerSentEvent<Object>> originalExcerpts(List<Source> supportingSources) {
+        String excerpts = supportingSources.stream().map(source -> source.excerpt() + "[" + source.number() + "]")
+                .collect(Collectors.joining("\n\n"));
+        Set<Integer> cited = supportingSources.stream().map(Source::number).collect(Collectors.toCollection(LinkedHashSet::new));
+        return Flux.just(event("replace", Map.of("text", excerpts)), done("excerpt", cited));
     }
 
     private boolean introducesUnsupportedNumber(String draft, List<Source> supportingSources) {

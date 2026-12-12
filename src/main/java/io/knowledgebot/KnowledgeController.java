@@ -5,6 +5,7 @@ import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -75,7 +76,11 @@ final class KnowledgeController {
     record Question(@NotBlank @Size(max = 500) String question,
                     @Pattern(regexp = DOCUMENT_ID) String documentId,
                     @Size(max = DocumentLibrary.DOCUMENT_LIMIT) List<@NotNull @Pattern(regexp = DOCUMENT_ID) String> documentIds,
-                    @Pattern(regexp = "answer|search") String mode) {
+                    @Pattern(regexp = "answer|search|exact") String mode) {
+        Answers.Mode selectedMode() {
+            return mode == null ? Answers.Mode.ANSWER : Answers.Mode.valueOf(mode.toUpperCase(Locale.ROOT));
+        }
+
         List<String> selectedDocuments() {
             if (documentId != null) {
                 if (documentIds != null && !documentIds.isEmpty()) {
@@ -129,27 +134,36 @@ final class KnowledgeController {
         String workspace = access.workspace(scope, authentication);
         return ResponseEntity.ok().header("X-Accel-Buffering", "no")
                 .body(answers.stream(workspace, question.question().strip(), question.selectedDocuments(),
-                        "search".equals(question.mode())));
+                        question.selectedMode()));
     }
 
     @GetMapping("/healthz")
-    ResponseEntity<Map<String, String>> health() {
-        boolean ready = false;
-        if (availability.getReadinessState() == ReadinessState.ACCEPTING_TRAFFIC) {
-            try {
-                JsonNode tags = ollama.get().uri("/api/tags").retrieve().body(JsonNode.class);
-                var availableModels = new HashSet<String>();
-                if (tags != null) {
-                    tags.path("models").forEach(model -> availableModels.add(model.path("name").asText()));
-                }
-                ready = modelAvailable(availableModels, chatModel) && modelAvailable(availableModels, embeddingModel)
-                        && chroma.healthy();
-            } catch (RuntimeException exception) {
-                // A dependency is unreachable. Health reports only readiness, with no internal endpoint details.
-            }
-        }
+    ResponseEntity<Map<String, Object>> health() {
+        boolean indexReady = availability.getReadinessState() == ReadinessState.ACCEPTING_TRAFFIC && indexAvailable();
+        boolean ready = indexReady && modelsAvailable();
         return ResponseEntity.status(ready ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE)
-                .body(Map.of("status", ready ? "up" : "unavailable"));
+                .body(Map.of("status", ready ? "up" : "unavailable", "indexReady", indexReady));
+    }
+
+    private boolean indexAvailable() {
+        try {
+            return chroma.healthy();
+        } catch (RuntimeException exception) {
+            return false;
+        }
+    }
+
+    private boolean modelsAvailable() {
+        try {
+            JsonNode tags = ollama.get().uri("/api/tags").retrieve().body(JsonNode.class);
+            var availableModels = new HashSet<String>();
+            if (tags != null) {
+                tags.path("models").forEach(model -> availableModels.add(model.path("name").asText()));
+            }
+            return modelAvailable(availableModels, chatModel) && modelAvailable(availableModels, embeddingModel);
+        } catch (RuntimeException exception) {
+            return false;
+        }
     }
 
     private boolean modelAvailable(HashSet<String> availableModels, String configured) {

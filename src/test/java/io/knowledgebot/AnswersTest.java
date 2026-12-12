@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.knowledgebot.Answers.Mode;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.model.ChatModel;
@@ -30,7 +31,8 @@ class AnswersTest {
     private final ChromaStore store = mock(ChromaStore.class);
     private final EmbeddingModel embeddings = mock(EmbeddingModel.class);
     private final ChatModel chat = mock(ChatModel.class);
-    private final Answers answers = new Answers(store, new QueryEmbeddings(embeddings), chat, new InferenceGate(), new ObjectMapper(),
+    private final InferenceGate inference = new InferenceGate();
+    private final Answers answers = new Answers(store, new QueryEmbeddings(embeddings, inference), chat, inference, new ObjectMapper(),
             new KnowledgeSettings(URI.create("http://localhost:8000"), true, 0.51,
                     URI.create("http://localhost:8080"), new KnowledgeSettings.OAuth(false, null, null, null)));
 
@@ -49,12 +51,12 @@ class AnswersTest {
         when(store.query(eq("github-101"), eq(scope), any(float[].class), eq(4)))
                 .thenReturn(List.of(new ChromaStore.Match("doc-a", "排班制度", "交接", 0, 1, "应当交接。", 0.25)))
                 .thenReturn(List.of());
-        var matches = events("几点交班？", scope, true);
+        var matches = events("几点交班？", scope, Mode.SEARCH);
         assertThat(matches).extracting(ServerSentEvent::event).containsExactly("status", "sources", "done");
         assertThat(matches.get(1).data().toString()).contains("排班制度");
         assertThat(matches.getLast().data().toString()).contains("outcome=matched", "cited=[]");
 
-        var afterDeletion = events("几点交班？", scope, true);
+        var afterDeletion = events("几点交班？", scope, Mode.SEARCH);
         assertThat(afterDeletion).extracting(ServerSentEvent::event).containsExactly("status", "sources", "replace", "done");
         assertThat(afterDeletion.get(1).data()).isEqualTo(List.of());
         assertThat(afterDeletion.getLast().data().toString()).contains("outcome=insufficient");
@@ -65,9 +67,39 @@ class AnswersTest {
 
     @Test
     void aColdSearchWithNoAccessibleDocumentsSkipsBothModels() {
-        var events = events("几点交班？", List.of("missing-a", "missing-b"), true);
+        var events = events("几点交班？", List.of("missing-a", "missing-b"), Mode.SEARCH);
         assertThat(events.getLast().data().toString()).contains("outcome=insufficient");
         verifyNoInteractions(chat, embeddings);
+    }
+
+    @Test
+    void exactSearchUsesIndexAndValidatesTheHighlightWithoutEitherModel() {
+        var scope = List.of("doc-a", "doc-b");
+        when(store.findText("github-101", scope, TextSearch.exact("p1").storagePattern(), 16)).thenReturn(List.of(
+                new ChromaStore.Match("doc-a", "手册", "高优先", 0, 1, "🚨P10：半小时，P1 告警：十分钟。", Double.NaN),
+                new ChromaStore.Match("doc-b", "手册", "低优先", 0, 1, "P10 故障。", Double.NaN)));
+        var events = inference.run(() -> events("p1", scope, Mode.EXACT));
+        assertThat(events).extracting(ServerSentEvent::event).containsExactly("status", "sources", "done");
+        assertThat((List<?>) events.get(1).data()).singleElement().satisfies(result -> {
+            var source = (Answers.Source) result;
+            assertThat(source.documentId()).isEqualTo("doc-a");
+            assertThat(source.excerpt().substring(source.match().start(), source.match().end())).isEqualTo("P1");
+        });
+        verifyNoInteractions(embeddings, chat);
+    }
+
+    @Test
+    void cachedSemanticSearchCanFinishWhileInferenceIsOccupied() {
+        retrievedMatch(0.25);
+        var scope = List.of("doc");
+        assertThat(events("几点交班？", scope, Mode.SEARCH).getLast().data().toString()).contains("outcome=matched");
+        inference.run(() -> {
+            assertThat(events("几点交班？", scope, Mode.SEARCH).getLast().data().toString()).contains("outcome=matched");
+            assertThat(events("从未查过的语句", scope, Mode.SEARCH).getLast().event()).isEqualTo("failure");
+            return null;
+        });
+        verify(embeddings).embed(anyString());
+        verifyNoInteractions(chat);
     }
 
     @Test
@@ -138,10 +170,48 @@ class AnswersTest {
                 new ChromaStore.Match("manual", "手册", "P10 故障", 0, 2, "当日确认。", 0.28),
                 new ChromaStore.Match("manual", "手册", "复盘", 0, 3, "两个工作日内复盘。", 0.30)));
         when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply("{\"answer\":\"十分钟内确认。\",\"citations\":[1]}")));
-        assertThat(events("P1 故障需要何时确认？", List.of(), false).get(1).data().toString())
+        assertThat(events("P1 故障需要何时确认？", List.of(), Mode.ANSWER).get(1).data().toString())
                 .contains("P1 故障").doesNotContain("P10 故障", "复盘");
-        assertThat(events("P1 故障的确认和复盘时限？", List.of(), true).get(1).data().toString())
+        assertThat(events("P1 故障的确认和复盘时限？", List.of(), Mode.SEARCH).get(1).data().toString())
                 .contains("P1 故障", "两个工作日内复盘").doesNotContain("P10 故障");
+    }
+
+    @Test
+    void aSimilarIncidentLevelCannotStandInForAnAbsentIdentifier() {
+        when(store.hasDocuments("github-101", List.of())).thenReturn(true);
+        when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
+        when(store.query(eq("github-101"), eq(List.of()), any(float[].class), eq(8))).thenReturn(List.of(
+                new ChromaStore.Match("manual", "手册", "P1 故障", 0, 1, "10 分钟内确认。", 0.25)));
+        var events = events("P10 故障多久确认？", List.of(), Mode.ANSWER);
+        assertThat(events).extracting(ServerSentEvent::event).containsExactly("status", "sources", "replace", "done");
+        assertThat(events.get(1).data()).isEqualTo(List.of());
+        assertThat(events.get(2).data().toString()).contains("p10");
+        assertThat(events.getLast().data().toString()).contains("outcome=insufficient");
+        verify(store).findText("github-101", List.of(), TextSearch.anyCode(List.of("p10")), 16);
+        verifyNoInteractions(chat);
+    }
+
+    @Test
+    void exactEvidenceCanRescueAnIdentifierMissingFromTheDenseResults() {
+        when(store.hasDocuments("github-101", List.of())).thenReturn(true);
+        when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
+        when(store.query(eq("github-101"), eq(List.of()), any(float[].class), eq(8))).thenReturn(List.of(
+                new ChromaStore.Match("other", "手册", "P1 故障", 0, 1, "10 分钟内确认。", 0.25)));
+        when(store.findText("github-101", List.of(), TextSearch.anyCode(List.of("p10")), 16)).thenReturn(List.of(
+                new ChromaStore.Match("exact", "工单", "P10 故障", 0, 1, "P10 工单需 45 分钟内确认。", Double.NaN)));
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply("{\"answer\":\"P10 在 45 分钟内确认。\",\"citations\":[1]}")));
+        var events = events("P10 故障多久确认？", List.of(), Mode.ANSWER);
+        assertThat(events.get(1).data().toString()).contains("45 分钟").doesNotContain("10 分钟内确认");
+        assertThat(events.getLast().data().toString()).contains("outcome=answered");
+    }
+
+    @Test
+    void aGeneratedCodeMustBeSupportedEvenWhenItsDigitsArePresentInTheSource() {
+        retrievedMatch(0.25, "P1 工单在 10 分钟内确认。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply("{\"answer\":\"P10 需在 10 分钟内确认。\",\"citations\":[1]}")));
+        var events = events();
+        assertThat(events.get(events.size() - 2).data().toString()).contains("P1 工单").doesNotContain("P10");
+        assertThat(events.getLast().data().toString()).contains("outcome=excerpt");
     }
 
     @Test
@@ -167,7 +237,7 @@ class AnswersTest {
     @Test
     void queryVectorsAreReusedOnlyWithinTheSameWorkspace() {
         when(embeddings.embed(anyString())).thenReturn(new float[]{1f}, new float[]{2f});
-        var queryEmbeddings = new QueryEmbeddings(embeddings);
+        var queryEmbeddings = new QueryEmbeddings(embeddings, inference);
         assertThat(queryEmbeddings.embedIfNeeded("github-101", "几点交班？", () -> true).orElseThrow()).containsExactly(1f);
         assertThat(queryEmbeddings.embedIfNeeded("github-101", "几点交班？", () -> false).orElseThrow()).containsExactly(1f);
         assertThat(queryEmbeddings.embedIfNeeded("github-202", "几点交班？", () -> false)).isEmpty();
@@ -187,11 +257,11 @@ class AnswersTest {
     }
 
     private List<ServerSentEvent<Object>> events() {
-        return events("几点交班？", List.of("doc"), false);
+        return events("几点交班？", List.of("doc"), Mode.ANSWER);
     }
 
-    private List<ServerSentEvent<Object>> events(String question, List<String> scope, boolean searchOnly) {
-        return answers.stream("github-101", question, scope, searchOnly).collectList().block(Duration.ofSeconds(5));
+    private List<ServerSentEvent<Object>> events(String question, List<String> scope, Mode mode) {
+        return answers.stream("github-101", question, scope, mode).collectList().block(Duration.ofSeconds(5));
     }
 
     private ChatResponse reply(String text) {

@@ -108,8 +108,24 @@ final class ChromaStore {
             double distance = distances.path(index).asDouble(Double.POSITIVE_INFINITY);
             String text = texts.path(index).asText("");
             if (matchesSelection(row, workspace, documentIds) && Double.isFinite(distance) && !text.isBlank()) {
-                matches.add(new Match(row.path("document_id").asText(), row.path("title").asText(),
-                        row.path("section").asText(), row.path("page").asInt(), row.path("part").asInt(), text, distance));
+                matches.add(match(row, text, distance));
+            }
+        }
+        return matches;
+    }
+
+    List<Match> findText(String workspace, List<String> documentIds, String exactPattern, int limit) {
+        JsonNode rows = postToCollection("/get", Map.of("where", searchScope(workspace, documentIds),
+                "where_document", Map.of("$regex", exactPattern), "limit", limit,
+                "include", List.of("metadatas", "documents")));
+        JsonNode metadata = rows.path("metadatas");
+        JsonNode texts = rows.path("documents");
+        List<Match> matches = new ArrayList<>();
+        for (int index = 0; index < metadata.size(); index++) {
+            JsonNode row = metadata.path(index);
+            String text = texts.path(index).asText("");
+            if (matchesSelection(row, workspace, documentIds) && !text.isBlank()) {
+                matches.add(match(row, text, Double.NaN));
             }
         }
         return matches;
@@ -152,6 +168,11 @@ final class ChromaStore {
     private IndexedDocument indexedDocument(JsonNode metadata) {
         return new IndexedDocument(metadata.path("document_id").asText(), metadata.path("title").asText(),
                 metadata.path("parts").asInt(), metadata.path("bytes").asLong(), metadata.path("indexed_at").asText());
+    }
+
+    private Match match(JsonNode row, String text, double distance) {
+        return new Match(row.path("document_id").asText(), row.path("title").asText(),
+                row.path("section").asText(), row.path("page").asInt(), row.path("part").asInt(), text, distance);
     }
 
     private JsonNode postToCollection(String path, Object body) {

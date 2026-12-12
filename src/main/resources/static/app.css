@@ -38,6 +38,8 @@ h1, h2, p { margin: 0; }
 .reachability i { height: 7px; width: 7px; display: inline-block; border-radius: 50%; background: #a9b7ca; }
 .reachability[data-state="up"] { color: var(--green); }
 .reachability[data-state="up"] i { background: #319a76; box-shadow: 0 0 0 4px #e7f5ef; }
+.reachability[data-state="index"] { color: #815314; }
+.reachability[data-state="index"] i { background: #bb8328; }
 .reachability[data-state="down"] { color: var(--red); }
 .reachability[data-state="down"] i { background: var(--red); }
 .username { max-width: 160px; text-overflow: ellipsis; overflow: hidden; font-weight: 650; }
@@ -175,6 +177,7 @@ label.document-select { cursor: pointer; }
 .source-title { display: block; font-size: 12px; font-weight: 750; overflow-wrap: anywhere; }
 .source-place { color: var(--muted); display: block; font-size: 11px; overflow-wrap: anywhere; }
 .source-excerpt { margin-top: 11px; padding: 0 0 0 9px; border-left: 2px solid #b9cdf9; color: #334867; font-size: 12px; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; }
+.phrase-match { color: #583800; background: #ffecae; border-radius: 3px; }
 .source-location { margin-top: 8px; padding-inline: 4px; color: var(--blue); font-size: 12px; }
 .reader-back { margin: -6px 0 10px -7px; color: var(--blue); }
 .evidence .reader-title { font-size: 17px; overflow-wrap: anywhere; }

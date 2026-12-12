@@ -128,10 +128,15 @@ class WorkspaceSecurityTest {
                         .content(selection)).andExpect(status().isUnauthorized());
         mvc.perform(post("/api/workspaces/private/ask?owner=202").with(github(101)).with(csrf())
                         .contentType(MediaType.APPLICATION_JSON).content(selection)).andExpect(status().isOk());
-        verify(answers).stream("github-101", "有哪些规定？", List.of(first, second), true);
+        verify(answers).stream("github-101", "有哪些规定？", List.of(first, second), Answers.Mode.SEARCH);
+        mvc.perform(post("/api/workspaces/private/ask?owner=101").with(github(202)).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"question\":\"P1\",\"documentIds\":[\"" + first + "\"],\"mode\":\"exact\"}"))
+                .andExpect(status().isOk());
+        verify(answers).stream("github-202", "P1", List.of(first), Answers.Mode.EXACT);
         mvc.perform(post("/api/workspaces/demo/ask").with(csrf()).contentType(MediaType.APPLICATION_JSON)
                         .content("{\"question\":\"几点？\",\"documentId\":\"" + first + "\"}")).andExpect(status().isOk());
-        verify(answers).stream("demo", "几点？", List.of(first), false);
+        verify(answers).stream("demo", "几点？", List.of(first), Answers.Mode.ANSWER);
     }
 
     @Test

@@ -15,13 +15,26 @@ final class QueryEmbeddings {
     private static final long TTL_NANOS = Duration.ofMinutes(5).toNanos();
     private final LinkedHashMap<Key, Entry> cache = new LinkedHashMap<>(16, 0.75f, true);
     private final EmbeddingModel model;
+    private final InferenceGate inference;
 
-    QueryEmbeddings(EmbeddingModel model) {
+    QueryEmbeddings(EmbeddingModel model, InferenceGate inference) {
         this.model = model;
+        this.inference = inference;
     }
 
     Optional<float[]> embedIfNeeded(String workspace, String question, BooleanSupplier hasDocuments) {
         Key key = new Key(workspace, ChromaStore.sha256(question.getBytes(StandardCharsets.UTF_8)));
+        var cached = cachedVector(key);
+        if (cached.isPresent()) {
+            return cached;
+        }
+        if (!hasDocuments.getAsBoolean()) {
+            return Optional.empty();
+        }
+        return Optional.of(inference.run(() -> cachedVector(key).orElseGet(() -> embedAndCache(key, question))));
+    }
+
+    private Optional<float[]> cachedVector(Key key) {
         synchronized (cache) {
             long now = System.nanoTime();
             Entry entry = cache.get(key);
@@ -29,11 +42,11 @@ final class QueryEmbeddings {
                 return Optional.of(entry.vector());
             }
             cache.remove(key);
-        }
-        if (!hasDocuments.getAsBoolean()) {
             return Optional.empty();
         }
+    }
 
+    private float[] embedAndCache(Key key, String question) {
         // Qwen3 Embedding uses an instruction for queries and raw text for indexed passages.
         float[] vector = model.embed("Instruct: Retrieve passages that answer the user's question\nQuery: " + question);
         if (vector == null || vector.length == 0) {
@@ -45,7 +58,7 @@ final class QueryEmbeddings {
                 cache.pollFirstEntry();
             }
         }
-        return Optional.of(vector);
+        return vector;
     }
 
     private record Key(String workspace, String questionHash) {}

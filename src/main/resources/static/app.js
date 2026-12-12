@@ -39,7 +39,13 @@ function setReachability(status, label) {
 async function checkHealth() {
     try {
         const response = await fetch('/healthz', { cache: 'no-store', signal: AbortSignal.timeout(8500) });
-        setReachability(response.ok ? 'up' : 'down', response.ok ? '本地模型就绪' : '服务未就绪');
+        if (response.ok) {
+            setReachability('up', '本地模型就绪');
+        } else if ((await response.json()).indexReady) {
+            setReachability('index', '索引就绪，模型暂不可用');
+        } else {
+            setReachability('down', '服务未就绪');
+        }
     } catch {
         setReachability('down', '服务未就绪');
     }
@@ -71,10 +77,15 @@ function visibleScope() {
 
 function updateComposer() {
     const ready = visibleScope() && state.documents.length > 0 && !state.loading && !state.writing;
-    const searching = ui.mode.value === 'search';
+    const mode = ui.mode.value;
+    const searching = mode !== 'answer';
+    const hints = {
+        answer: '输入你想核对的问题…',
+        search: '输入想在原文中查找的内容…',
+        exact: '输入原文词句或编号，例如 P1…'
+    };
     ui.question.disabled = !ready;
-    ui.question.placeholder = ready
-        ? (searching ? '输入想在原文中查找的内容…' : '输入你想核对的问题…') : '文档就绪后可开始检索';
+    ui.question.placeholder = ready ? hints[mode] : '文档就绪后可开始检索';
     ui.send.disabled = !ready || !ui.question.value.trim() || !!state.active;
     ui.send.hidden = !!state.active;
     ui.stop.hidden = !state.active;
@@ -272,10 +283,11 @@ function appendTurn(question, mode) {
     const status = create('span', 'answer-status', '检索中');
     const mark = create('span', 'answer-mark', '知');
     mark.setAttribute('aria-hidden', 'true');
-    header.append(mark, create('strong', null, mode === 'search' ? '原文检索' : '知识库回答'), status);
+    const title = { answer: '知识库回答', search: '原文检索', exact: '精确查找' }[mode];
+    header.append(mark, create('strong', null, title), status);
     const content = create('div', 'answer-content');
     const actions = create('div', 'turn-actions');
-    const evidenceButton = create('button', 'button outline', mode === 'search' ? '查看命中原文' : '查看本轮依据');
+    const evidenceButton = create('button', 'button outline', mode === 'answer' ? '查看本轮依据' : '查看命中原文');
     evidenceButton.type = 'button';
     evidenceButton.hidden = true;
     const exportButton = create('button', 'button outline', '导出本轮');
@@ -301,8 +313,7 @@ function showAnswer(turn) {
             const link = create('button', 'lookup-location', source.title);
             link.type = 'button';
             link.addEventListener('click', () => void openReader(source.documentId, source.title, source.part, link));
-            item.append(link, create('span', 'source-place', passageLocation(source)),
-                create('p', 'source-excerpt', source.excerpt));
+            item.append(link, create('span', 'source-place', passageLocation(source)), sourceExcerpt(source));
             matches.append(item);
         }
         turn.content.replaceChildren(matches);
@@ -345,7 +356,7 @@ function setEvidence(turn, requestedNumber, focus = false) {
         tip.textContent = '提问后可以在这里查看检索到的片段，并核对回答中的引用。';
     } else if (!sources.length) {
         tip.textContent = turn.final ? '本轮没有可引用的文档片段。' : '正在检索与问题相关的文档片段。';
-    } else if (turn.mode === 'search') {
+    } else if (turn.mode !== 'answer') {
         tip.textContent = '展开命中片段，或跳转到文档中的对应位置。';
     } else {
         tip.textContent = '点击片段标题查看原文。编号与回答中的引用对应。';
@@ -363,13 +374,26 @@ function setEvidence(turn, requestedNumber, focus = false) {
         const locate = create('button', 'button small source-location', '在文档中定位');
         locate.type = 'button';
         locate.addEventListener('click', () => void openReader(source.documentId, source.title, source.part, locate));
-        detail.append(summary, create('p', 'source-excerpt', source.excerpt), locate);
+        detail.append(summary, sourceExcerpt(source), locate);
         ui.sources.append(detail);
         if (focus && opened === source.number) {
             summary.focus({ preventScroll: true });
             detail.scrollIntoView({ block: 'nearest' });
         }
     }
+}
+
+function sourceExcerpt(source) {
+    const { excerpt, match } = source;
+    const paragraph = create('p', 'source-excerpt');
+    if (match && Number.isInteger(match.start) && Number.isInteger(match.end)
+        && match.start >= 0 && match.start < match.end && match.end <= excerpt.length) {
+        paragraph.append(excerpt.slice(0, match.start), create('mark', 'phrase-match', excerpt.slice(match.start, match.end)),
+            excerpt.slice(match.end));
+    } else {
+        paragraph.textContent = excerpt;
+    }
+    return paragraph;
 }
 
 function passageLocation(passage) {
@@ -435,7 +459,7 @@ async function openReader(id, title, part, origin) {
 }
 
 function exportTurn(turn) {
-    const searching = turn.mode === 'search';
+    const searching = turn.mode !== 'answer';
     const references = turn.sources.filter(source => searching || turn.cited.includes(source.number))
         .map(source => `[${source.number}] ${source.title}（${passageLocation(source)}）\n${source.excerpt}`);
     const text = (searching ? ['检索词', turn.question, '', '命中原文', ...references]
@@ -512,13 +536,13 @@ function handleEvent(turn, event, data) {
         case 'done':
             turn.cited = data.cited;
             finishTurn(turn, data.outcome, {
-                answered: '回答完成', excerpt: '原文摘录', insufficient: turn.mode === 'search' ? '未找到原文' : '资料不足',
+                answered: '回答完成', excerpt: '原文摘录', insufficient: turn.mode === 'answer' ? '资料不足' : '未找到原文',
                 unverified: '引用校验未通过', matched: `命中 ${turn.sources.length} 段`
             }[data.outcome]);
             break;
         case 'failure':
             turn.text = data.message;
-            finishTurn(turn, 'failure', turn.mode === 'search' ? '检索未完成' : '问答未完成');
+            finishTurn(turn, 'failure', turn.mode === 'answer' ? '问答未完成' : '检索未完成');
             break;
     }
 }
@@ -547,7 +571,7 @@ async function ask(question) {
         if (!turn.final) throw new Error('连接提前结束，请重试。');
     } catch (error) {
         if (state.active !== run) return;
-        const task = mode === 'search' ? '检索' : '问答';
+        const task = mode === 'answer' ? '问答' : '检索';
         turn.text = controller.signal.aborted ? `本轮${task}已停止。` : error.message;
         finishTurn(turn, 'failure', controller.signal.aborted ? `已停止${task}` : `${task}未完成`);
     } finally {
