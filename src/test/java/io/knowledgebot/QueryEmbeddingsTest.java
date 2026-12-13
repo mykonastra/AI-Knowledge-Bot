@@ -40,8 +40,9 @@ class QueryEmbeddingsTest {
 
         try {
             assertThat(started.await(4, TimeUnit.SECONDS)).isTrue();
-            var second = queries.embedIfNeeded("github-101", "几点交接？", () -> true).toFuture();
             assertThat(queries.embedIfNeeded("github-101", "几点交接？", () -> false).block(Duration.ofSeconds(4))).isNull();
+            // A validated selection attaches to the in-flight vector without another asynchronous document check.
+            var second = queries.embed("github-101", "几点交接？").toFuture();
             assertThatThrownBy(() -> queries.embedIfNeeded("github-202", "几点交接？", () -> true)
                     .block(Duration.ofSeconds(4)))
                     .hasCauseInstanceOf(ApiProblem.class)
