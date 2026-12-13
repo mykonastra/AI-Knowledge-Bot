@@ -39,6 +39,8 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.multipart.MultipartFile;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -57,6 +59,7 @@ final class KnowledgeController {
     private final String chatModel;
     private final String embeddingModel;
     private final ApplicationAvailability availability;
+    private final Mono<DependencyStatus> dependencyStatus;
 
     KnowledgeController(KnowledgeSettings settings, WorkspaceAccess access, DocumentLibrary library, Answers answers,
                         ChromaStore chroma, ApplicationAvailability availability, ObjectMapper json,
@@ -75,12 +78,17 @@ final class KnowledgeController {
         var requests = new JdkClientHttpRequestFactory(HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build());
         requests.setReadTimeout(Duration.ofSeconds(3));
         ollama = RestClient.builder().requestFactory(requests).baseUrl(ollamaBase).build();
+        dependencyStatus = Mono.fromSupplier(() -> {
+            boolean indexed = indexAvailable();
+            return new DependencyStatus(indexed, indexed && modelsAvailable());
+        }).subscribeOn(Schedulers.boundedElastic()).cache(Duration.ofSeconds(2));
     }
 
     record Session(boolean demoEnabled, boolean githubLogin, boolean privateAccess, String username, String accountId, String model,
                    String csrfHeader, String csrfToken) {}
 
     record DocumentSearch(@NotBlank @Size(max = 500) String phrase) {}
+    private record DependencyStatus(boolean indexReady, boolean modelsReady) {}
 
     record Question(@NotBlank @Size(max = 500) String question,
                     @Pattern(regexp = DOCUMENT_ID) String documentId,
@@ -255,9 +263,15 @@ final class KnowledgeController {
     }
 
     @GetMapping("/healthz")
-    ResponseEntity<Map<String, Object>> health() {
-        boolean indexReady = indexReady();
-        boolean modelsReady = indexReady && modelsAvailable();
+    Mono<ResponseEntity<Map<String, Object>>> health() {
+        if (!acceptingTraffic()) return Mono.just(healthResponse(false, false));
+        return dependencyStatus.map(sample -> {
+            boolean indexReady = acceptingTraffic() && sample.indexReady();
+            return healthResponse(indexReady, indexReady && sample.modelsReady());
+        });
+    }
+
+    private ResponseEntity<Map<String, Object>> healthResponse(boolean indexReady, boolean modelsReady) {
         boolean demoReady = library.demoReady();
         boolean ready = indexReady && modelsReady && demoReady;
         return ResponseEntity.status(ready ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE)
@@ -266,7 +280,11 @@ final class KnowledgeController {
     }
 
     private boolean indexReady() {
-        return availability.getReadinessState() == ReadinessState.ACCEPTING_TRAFFIC && indexAvailable();
+        return acceptingTraffic() && indexAvailable();
+    }
+
+    private boolean acceptingTraffic() {
+        return availability.getReadinessState() == ReadinessState.ACCEPTING_TRAFFIC;
     }
 
     private boolean indexAvailable() {

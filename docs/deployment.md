@@ -33,6 +33,8 @@ docker compose -f compose.yml -f compose.production.yml ps
 
 Caddy 在应用的索引探针 `/readyz` 返回 200 后启动，并为已解析的域名自动申请证书。Ollama 初始化独立运行。只要 Chroma 可达，仍可浏览和精确查找已收录的原文。`/healthz` 还会检查所需模型是否已拉取，以及启用演示时资料是否已收录。 [Docker Compose 启动顺序](https://docs.docker.com/compose/how-tos/startup-order/) · [Caddy 自动 HTTPS](https://caddyserver.com/docs/automatic-https)
 
+工作台在前台定期更新状态，后台暂停探测。切回页面时立即复查。模型或索引状态变化后，`/healthz` 最多复用 2 秒内的依赖探测结果。
+
 若模型准备任务报错，查看 `docker compose -f compose.yml -f compose.production.yml logs ollama-models`。Ollama 恢复后，可用 `docker compose -f compose.yml -f compose.production.yml up -d --no-deps ollama-models` 重试缺失模型的下载。启用演示时，应用会自动重试收录，无需重启。
 
 `chroma-data` 持久化索引与文本，`ollama-models` 保存模型。更换嵌入模型会启用新集合，需要向该集合重新导入私有文档。旧集合仍保留在原数据卷。
@@ -46,6 +48,8 @@ Caddy 在应用的索引探针 `/readyz` 返回 200 后启动，并为已解析�
 打开测试文档，展开 **目录与文内查找** 核对小节、PDF 页码和原句高亮。遇到临时读取失败时，点击 **重试读取** 并核对高亮。从另一个会话归档同一文件，再返回原阅读器翻页，核对文档标题与片段内容。
 
 在验收文档中写入 `ＥＲＲ－３０２`，用 `ERR-302` 精确查找并定位到原文，核对高亮仍覆盖全角字形。模拟模型繁忙或连接中断时，核对空白输入框恢复了本轮问题和追问前文。
+
+在隔离的验收环境模拟 Ollama 不可用。核对 `/readyz` 返回 200、`/healthz` 报告索引就绪且模型不可用。使用 **仅搜原文** 查验收文档中的一段完整词句，确认提示「已按原词查找」，并核对结果、原文定位与导出。
 
 选中两份在用文档并执行一次可翻页的精确查找。从另一会话归档其中一份，再点击下一页，确认工作台提示范围变化并保留检索词。点击 **使用剩余文档** 后再次提交，核对结果只引用仍在用的文档。
 

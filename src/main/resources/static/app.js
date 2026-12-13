@@ -32,6 +32,13 @@ const state = {
 };
 const indexingDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' });
 const pendingPassageKey = 'kb.pending-passage';
+const literalFallbackLabels = new Map([
+    ['embeddingBusyLiteral', '语义检索繁忙 · 已按原词查找'],
+    ['embeddingUnavailableLiteral', '语义检索暂不可用 · 已按原词查找']
+]);
+let healthTimer;
+let healthPending = false;
+let lastReadiness = null;
 
 function create(tag, className, text) {
     const node = document.createElement(tag);
@@ -55,7 +62,9 @@ function setReachability(status, label) {
     ui.reachability.setAttribute('aria-label', label);
 }
 
-async function checkHealth(previous = null) {
+async function checkHealth() {
+    if (document.hidden || healthPending) return;
+    healthPending = true;
     let readiness = { indexReady: false, demoReady: false };
     let healthy = false;
     try {
@@ -72,6 +81,10 @@ async function checkHealth(previous = null) {
     } catch {
         setReachability('down', '服务未就绪');
     }
+    const previous = lastReadiness;
+    lastReadiness = readiness;
+    healthPending = false;
+    if (!document.hidden) healthTimer = window.setTimeout(() => void checkHealth(), healthy ? 30_000 : 8000);
     const scope = state.scope;
     if (previous && readiness.indexReady && visibleScope() && !state.writing
         && (!previous.indexReady || (scope === 'demo' && !previous.demoReady && readiness.demoReady))) {
@@ -79,7 +92,6 @@ async function checkHealth(previous = null) {
             if (result && state.scope === scope && !state.writing) libraryMessage('');
         });
     }
-    if (!healthy) window.setTimeout(() => void checkHealth(readiness), 8000);
 }
 
 function csrfHeaders() {
@@ -1062,7 +1074,9 @@ function turnText(turn) {
     const history = turn.previousQuestions.length ? ['前文问题', ...turn.previousQuestions, ''] : [];
     const answerHeading = turn.status.dataset.outcome === 'excerpt' ? '原文摘录' : '回答';
     const coverage = searching && turn.missingCodes.length ? [missingLookupText(turn), ''] : [];
-    return (searching ? ['检索词', turn.question, scope, '', ...coverage, heading, ...references]
+    const fallback = literalFallbackLabels.get(turn.fallback);
+    const searchDetails = fallback ? [fallback, ''] : [];
+    return (searching ? ['检索词', turn.question, scope, '', ...searchDetails, ...coverage, heading, ...references]
         : [...history, '问题', turn.question, scope, '', answerHeading, renderCitedText(turn, reference).join(''), '', '引用', ...references]).join('\n');
 }
 
@@ -1162,6 +1176,7 @@ function finishTurn(turn, outcome, label) {
 }
 
 function turnLabel(turn, outcome, fallback) {
+    if (literalFallbackLabels.has(fallback)) return literalFallbackLabels.get(fallback);
     if (fallback === 'embeddingBusy' || fallback === 'embeddingUnavailable') {
         const status = fallback === 'embeddingBusy' ? '语义检索繁忙' : '语义检索暂不可用';
         const label = { excerpt: '原文摘录', matched: '已按编号检索', insufficient: '编号资料不足' }[outcome];
@@ -1221,6 +1236,7 @@ function handleEvent(turn, event, data) {
                 break;
             }
             turn.cited = data.cited;
+            turn.fallback = data.fallback;
             turn.missingCodes = data.missingCodes ?? [];
             if (turn.pager) {
                 turn.pager.previousCursor = data.previousCursor ?? null;
@@ -1574,6 +1590,10 @@ ui.question.addEventListener('keydown', event => {
     }
 });
 ui.form.addEventListener('submit', event => { event.preventDefault(); void ask(ui.question.value); });
+document.addEventListener('visibilitychange', () => {
+    window.clearTimeout(healthTimer);
+    if (!document.hidden) void checkHealth();
+});
 byId('suggestions').addEventListener('click', event => {
     const button = event.target.closest('[data-question]');
     if (button) void ask(button.dataset.question);

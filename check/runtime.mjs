@@ -21,6 +21,7 @@ const embedModel = 'runtime-embed:1';
 const chatModel = 'runtime-chat:1';
 let online = false;
 let chats = 0;
+let catalogChecks = 0;
 let generated = '';
 let generatedCitations = [1];
 
@@ -30,6 +31,7 @@ function json(response, status, body) {
 }
 
 const ollama = createServer(async (request, response) => {
+    if (request.method === 'GET' && request.url === '/api/tags') catalogChecks++;
     if (!online) {
         request.resume();
         json(response, 503, { error: 'Model temporarily unavailable' });
@@ -48,6 +50,7 @@ const ollama = createServer(async (request, response) => {
             const embeddings = texts.map(text => {
                 if (/应用回滚条件|怎样才触发回滚/.test(text)) return [1, 0, 0];
                 if (/常规发布窗口|什么时候可以常规发布/.test(text)) return [1, 1, 1];
+                if (/交接时间与内容|值班交接是几点/.test(text)) return [1, 0, 1];
                 return /复盘/.test(text) ? [0, 0, 1] : [0, 1, 0];
             });
             json(response, 200, { model: embedModel, embeddings });
@@ -209,7 +212,24 @@ try {
     assert.equal(chats, 10);
     console.log('The cited clock window rejects a nearby freeze day and accepts equivalent weekday notation.');
 
+    const handoff = documents.find(document => document.title === '值班交接清单.md');
+    assert.ok(handoff);
+    const handoffQuestion = { documentId: handoff.id, question: '值班交接是几点？' };
+    generated = '每天 17:30 进行值班交接。';
+    const dailyHandoff = await ask(handoffQuestion);
+    assert.equal(dailyHandoff.at(-1).data.fallback, 'quantityMismatch');
+    assert.match(dailyHandoff.find(event => event.name === 'replace').data.text, /工作日 17:30/);
+    generated = '每个工作日北京时间 17:30 进行交接。';
+    assert.equal((await ask(handoffQuestion)).at(-1).data.outcome, 'answered');
+    assert.equal(chats, 12);
+
     online = false;
+    const literal = await ask({ question: '执行健康检查', mode: 'search' });
+    assert.equal(literal.at(-1).data.fallback, 'embeddingUnavailableLiteral');
+    const [literalSource] = literal.find(event => event.name === 'sources').data;
+    assert.equal(literalSource.documentId, rollback.id);
+    assert.equal(literalSource.excerpt.slice(literalSource.match.start, literalSource.match.end), '执行健康检查');
+    await ask({ question: '执行健康检查' }, 'failure');
     const fullWidth = await ask({ question: 'Ｐ１', mode: 'search', documentId: incidentManual.id });
     assert.equal(fullWidth.at(-1).data.outcome, 'matched');
     const fullWidthMatches = fullWidth.find(event => event.name === 'sources').data;
@@ -241,8 +261,19 @@ try {
         assert.equal(stale[1].data.status, 409);
         assert.equal(stale[1].data.code, 'documentScopeChanged');
     }
-    assert.equal(chats, 10);
-    console.log('Exact search, heading lookup, outline and passage reads work after losing the model again.');
+    assert.equal(chats, 12);
+    console.log('Literal fallback, exact search, heading lookup, outline and passage reads work after losing the model again.');
+
+    await delay(2200);
+    const beforeBurst = catalogChecks;
+    await Promise.all(Array.from({ length: 8 }, async () => {
+        const response = await http('/healthz');
+        assert.equal(response.status, 503);
+        assert.deepEqual(await response.json(), { status: 'unavailable', indexReady: true, modelsReady: false, demoReady: true });
+    }));
+    assert.equal(catalogChecks, beforeBurst + 1);
+    assert.equal((await http('/readyz')).status, 200);
+    console.log('Eight concurrent health requests share a single dependency check during a model outage.');
 } catch (error) {
     if (logs.length) console.error(logs.join('\n'));
     throw error;

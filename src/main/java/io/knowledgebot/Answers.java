@@ -196,17 +196,17 @@ final class Answers {
                     searchCode(workspace, documentIds, context.question(), requestedCodes));
         }
         if (documentIds.isEmpty()) {
-            return retrieveRanked(workspace, context, documentIds, "");
+            return retrieveRanked(workspace, context, documentIds, mode, "");
         }
         return lookup(() -> {
             String version = store.indexVersion(workspace);
             store.requireDocuments(workspace, documentIds);
             return version;
-        }).flatMap(version -> retrieveRanked(workspace, context, documentIds, version));
+        }).flatMap(version -> retrieveRanked(workspace, context, documentIds, mode, version));
     }
 
     private Mono<Retrieval> retrieveRanked(String workspace, QuestionContext context, List<String> documentIds,
-                                          String validatedVersion) {
+                                          Mode mode, String validatedVersion) {
         String question = context.retrievalText();
         var requestedCodes = context.requiredCodes();
         // The permit covers Chroma operations. Waiting for Ollama uses neither a permit nor a worker thread.
@@ -219,18 +219,29 @@ final class Answers {
                 .onErrorResume(QueryEmbeddings.Unavailable.class, error -> {
                     ApiProblem busy = error.getCause() instanceof ApiProblem problem
                             && problem.status() == HttpStatus.TOO_MANY_REQUESTS ? problem : null;
-                    if (requestedCodes.isEmpty()) {
-                        return Mono.error(busy == null ? error : busy);
+                    if (!requestedCodes.isEmpty()) {
+                        String fallback = busy == null ? "embeddingUnavailable" : "embeddingBusy";
+                        return lookupStableIndex(workspace, documentIds, validatedVersion,
+                                () -> fallbackForCodes(workspace, documentIds, requestedCodes, fallback));
                     }
-                    String fallback = busy == null ? "embeddingUnavailable" : "embeddingBusy";
-                    return lookupStableIndex(workspace, documentIds, validatedVersion,
-                            () -> fallbackForCodes(workspace, documentIds, requestedCodes, fallback));
+                    RuntimeException failure = busy == null ? error : busy;
+                    if (mode != Mode.SEARCH) return Mono.error(failure);
+                    return lookupStableIndex(workspace, documentIds, validatedVersion, () -> {
+                        var sources = literalSources(workspace, documentIds, context.question());
+                        if (sources.isEmpty()) throw failure;
+                        String fallback = busy == null ? "embeddingUnavailableLiteral" : "embeddingBusyLiteral";
+                        return new Retrieval(sources, Set.of(), null, null, fallback);
+                    });
                 });
     }
 
-    private Retrieval searchCode(String workspace, List<String> documentIds, String phrase, Set<String> codes) {
+    private List<Source> literalSources(String workspace, List<String> documentIds, String phrase) {
         var criterion = TextSearch.exact(phrase);
-        var text = exactSources(store.findText(workspace, documentIds, criterion.storagePattern(), MAX_SOURCES), criterion);
+        return exactSources(store.findText(workspace, documentIds, criterion.storagePattern(), MAX_SOURCES), criterion);
+    }
+
+    private Retrieval searchCode(String workspace, List<String> documentIds, String phrase, Set<String> codes) {
+        var text = literalSources(workspace, documentIds, phrase);
         if (!text.isEmpty()) {
             return new Retrieval(text, Set.of());
         }

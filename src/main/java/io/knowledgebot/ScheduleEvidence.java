@@ -21,6 +21,9 @@ final class ScheduleEvidence {
     private static final Pattern WEEKDAY_GROUP = Pattern.compile(
             WEEK + DAY + "(?:\\s*(?:[、,/和及与或]\\s*(?:" + WEEK + ")?|" + WEEK + ")" + DAY + ")*");
     private static final Pattern WEEKDAY = Pattern.compile(DAY);
+    private static final Pattern CALENDAR_CLOCK = Pattern.compile(
+            "(?<![0-9个])((?:每个|每)?工作日|非工作日|周末|双休日|每(?:一)?天|每日|(?:法定)?节假日)"
+            + "\\h*(?:的\\h*)?(?:北京时间\\h*)?" + CLOCK);
 
     private ScheduleEvidence() {}
 
@@ -49,6 +52,11 @@ final class ScheduleEvidence {
             if (!days.containsAll(claimedDays)) {
                 return true;
             }
+        }
+        var claimedTimes = calendarTimes(answer).toList();
+        if (!claimedTimes.isEmpty() && !excerpts.stream().flatMap(ScheduleEvidence::calendarTimes)
+                .collect(Collectors.toSet()).containsAll(claimedTimes)) {
+            return true;
         }
         var claimedDeadlines = deadlines(answer).toList();
         return !claimedDeadlines.isEmpty()
@@ -84,7 +92,21 @@ final class ScheduleEvidence {
         return DEADLINE.matcher(text).results().map(match -> new Deadline(match.group(1), match.group(2).endsWith("前")));
     }
 
+    private static Stream<CalendarTime> calendarTimes(String text) {
+        return CALENDAR_CLOCK.matcher(text).results().map(match -> new CalendarTime(calendar(match.group(1)), match.group(2)));
+    }
+
+    private static String calendar(String label) {
+        return switch (label) {
+            case "每个工作日", "每工作日" -> "工作日";
+            case "每一天", "每日" -> "每天";
+            case "双休日" -> "周末";
+            default -> label;
+        };
+    }
+
     private record TimeRange(String start, String end, boolean nextDay) {}
     private record Window(TimeRange time, Set<String> days) {}
     private record Deadline(String time, boolean before) {}
+    private record CalendarTime(String dayType, String time) {}
 }

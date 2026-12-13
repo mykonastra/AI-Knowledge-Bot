@@ -10,7 +10,7 @@
     </parent>
     <groupId>io.knowledgebot</groupId>
     <artifactId>ai-knowledge-bot</artifactId>
-    <version>2.15.0</version>
+    <version>2.16.0</version>
     <name>AI-Knowledge-Bot</name>
     <description>Self-hosted RAG workbench for private documents</description>
     <properties>

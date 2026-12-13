@@ -238,6 +238,54 @@ class AnswersTest {
     }
 
     @Test
+    void unavailableEmbeddingsCanStillFindLiteralEvidenceWithoutGeneratingAnAnswer() {
+        var documents = List.of("manual");
+        when(embeddings.embed(anyString())).thenThrow(new IllegalStateException("provider unavailable"));
+        when(store.findText("github-101", documents, TextSearch.exact("回滚复核").storagePattern(), 4)).thenReturn(List.of(
+                new ChromaStore.Match("manual", "规程.md", "流程", 0, 1, "🚨 回滚复核完成后再关闭告警。", Double.NaN)));
+
+        var result = events("回滚复核", documents, Mode.SEARCH);
+
+        assertThat(result).extracting(ServerSentEvent::event).containsExactly("status", "sources", "done");
+        assertThat(result.get(1).data().toString()).contains("回滚复核完成后", "Range[start=3, end=7]");
+        assertThat(result.getLast().data().toString()).contains("outcome=matched", "fallback=embeddingUnavailableLiteral");
+        verifyNoInteractions(chat);
+    }
+
+    @Test
+    void busyEmbeddingsReturnLiteralEvidenceOnlyWithinTheRequestedScope() {
+        var documents = List.of("manual");
+        when(store.findText("github-101", documents, TextSearch.exact("回滚复核").storagePattern(), 4)).thenReturn(List.of(
+                new ChromaStore.Match("manual", "规程.md", "流程", 0, 1, "回滚复核完成后再关闭告警。", Double.NaN)));
+
+        var result = inference.run(() -> events("回滚复核", documents, Mode.SEARCH));
+
+        assertThat(result.getLast().data().toString()).contains("outcome=matched", "fallback=embeddingBusyLiteral");
+        verify(store).requireDocuments("github-101", documents);
+        verifyNoInteractions(embeddings, chat);
+    }
+
+    @Test
+    void aLiteralMissWhileEmbeddingIsBusyReportsFailure() {
+        var result = inference.run(() -> events("无关的检索词", List.of("manual"), Mode.SEARCH));
+
+        assertThat(result).extracting(ServerSentEvent::event).containsExactly("status", "failure");
+        assertThat(result.getLast().data().toString()).contains("status=429");
+        verifyNoInteractions(embeddings, chat);
+    }
+
+    @Test
+    void modelOutageDoesNotTreatAQuestionWithoutACodeAsAnExactAnswer() {
+        var documents = List.of("manual");
+        when(embeddings.embed(anyString())).thenThrow(new IllegalStateException("provider unavailable"));
+
+        assertThat(events("回滚复核", documents, Mode.ANSWER)).extracting(ServerSentEvent::event)
+                .containsExactly("status", "failure");
+        verify(store, never()).findText(eq("github-101"), eq(documents), anyString(), anyInt());
+        verifyNoInteractions(chat);
+    }
+
+    @Test
     void anUnavailableEmbeddingModelCanStillReturnScopedOriginalsForAKnownCode() {
         var documents = List.of("manual");
         when(embeddings.embed(anyString())).thenThrow(new IllegalStateException("provider unavailable"));
@@ -783,6 +831,28 @@ class AnswersTest {
 
         assertThat(events("几点前要确认告警？", List.of("doc"), Mode.ANSWER).getLast().data().toString())
                 .contains("outcome=excerpt", "fallback=quantityMismatch");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"每天 17:30 交接。", "周末 17:30 交接。", "工作日 16:00 交接。"})
+    void rejectsChangingTheCalendarQualifierOfAHandoffTime(String answer) {
+        retrievedMatch(0.25, "工作日 17:30 交接，周末 16:00 交接。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"" + answer + "\",\"citations\":[1]}")));
+
+        var result = events("值班交接是几点？", List.of("doc"), Mode.ANSWER);
+
+        assertThat(result.getLast().data().toString()).contains("outcome=excerpt", "fallback=quantityMismatch");
+        assertThat(result.get(result.size() - 2).data().toString()).contains("工作日 17:30");
+    }
+
+    @Test
+    void acceptsTheSameCalendarAndClockInEquivalentWording() {
+        retrievedMatch(0.25, "工作日 09:30 交接，周末 16:00 交接。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"每个工作日北京时间９：３０交接。\",\"citations\":[1]}")));
+        assertThat(events("工作日值班交接是几点？", List.of("doc"), Mode.ANSWER).getLast().data().toString())
+                .contains("outcome=answered");
     }
 
     @Test

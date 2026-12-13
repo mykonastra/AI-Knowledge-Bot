@@ -64,6 +64,17 @@
 
 嵌入模型繁忙或接口异常时，带有完整编号的问题可以从已有正文、标题或文件名核对依据。问答返回带引用的原文摘录，「仅搜原文」显示按编号检索的结果。本轮已检索到可用片段时，生成模型繁忙或接口中断也会显示原文摘录。工作台保留跳回原文和导出入口。
 
+嵌入模型繁忙或暂不可用时，**仅搜原文**还会在所选范围内尝试按输入的完整词句查找。命中后可高亮、定位和导出原文，结果与导出都会注明本轮按原词查找。若原词也未命中，页面保留原来的故障提示，便于调整词句或重试。
+
+<details>
+<summary>查看语义检索中断时的原词查找</summary>
+
+![模型暂不可用时，原文检索与阅读器仍高亮「执行健康检查」](docs/images/literal-search-fallback.png)
+
+截图来自实际 Chroma 和模拟模型中断。
+
+</details>
+
 <details>
 <summary>查看标题和文件名中的编号如何定位原文</summary>
 
@@ -217,11 +228,12 @@ flowchart LR
 | 归档与版本切换 | 私有空间在一次 Chroma 读取中获取在用与归档列表。文档可直接上传至归档，替换同名文档时在一次 Chroma 请求中更新两份文档的检索范围。原文、片段 ID 和向量随文档保留。切换后旧的精确查找游标失效。跨多个索引查询的检索若遇到版本变化，会提示重试。 [Chroma 更新记录](https://docs.trychroma.com/reference/chroma-api/record/update-records) |
 | 私有检索 | 服务端以 GitHub 数字用户 ID 确定空间，查询、列举、阅读与删除均带空间过滤。联合检索用文档 ID 限定范围，并复核 Chroma 返回的归属。私有请求遇到账号已切换或登录已过期的响应时，工作台重载会话并清除旧页面上的私有内容。公开样例空间只读。 [Chroma 元数据筛选](https://docs.trychroma.com/docs/querying-collections/metadata-filtering) |
 | 追问 | 用户选择承接的问答后，最多携带两个前文问题来补全省略的主题。当前问题明确指定编号时优先检索该编号。生成所引用的证据来自本轮检索。 |
-| 带依据的回答 | 语义检索使用余弦相似度筛选。指定编号时，从候选片段、正文索引和文档标题中补齐依据。数值校验包括时限、周期、百分比和次数上下限，核对区间端点、单位，并区分「超过」与「为某个值时」等条件。时钟窗口还会核对跨日和关联星期。发现冲突时显示带引用的原文摘录及原因。 |
-| 原文检索 | 自然语言线索使用嵌入模型。完整编号直查支持全角和半角，按正文、小节标题与文件名取证。仅选一份文档且无可复用的空间目录时，只读取该文档的标签。精确查找按 Chroma 片段内的连续正文匹配，并保留原文位置。 [Chroma 全文检索](https://docs.trychroma.com/docs/querying-collections/full-text-search) · [Unicode 全角与半角字符表](https://www.unicode.org/charts/PDF/UFF00.pdf) |
+| 带依据的回答 | 语义检索使用余弦相似度筛选。指定编号时，从候选片段、正文索引和文档标题中补齐依据。数值校验包括时限、周期、百分比和次数上下限，核对区间端点、单位，并区分「超过」与「为某个值时」等条件。对可识别的时刻核对工作日、每天或周末等限定。时钟窗口还会核对跨日和关联星期。发现冲突时显示带引用的原文摘录及原因。 |
+| 原文检索 | 自然语言线索使用嵌入模型。完整编号直查支持全角和半角，按正文、小节标题与文件名取证。仅选一份文档且无可复用的空间目录时，只读取该文档的标签。精确查找和原词回退在 Chroma 片段内匹配连续正文，并保留原文位置。 [Chroma 全文检索](https://docs.trychroma.com/docs/querying-collections/full-text-search) · [Unicode 全角与半角字符表](https://www.unicode.org/charts/PDF/UFF00.pdf) |
 | 翻页与定位 | 逐一核对显式选择的文档仍可检索。精确查找的翻页请求必须沿用原文档范围和索引版本。已选文档移出时要重新确认范围，其余索引变更可从最新结果的第一页重查。阅读器通过片段 ID 读取指定位置所在的 12 段。 [Chroma 按 ID 读取](https://docs.trychroma.com/reference/chroma-api/record/get-records) |
 | 文档内导航 | 目录根据既有索引元数据聚合连续小节和 PDF 页码。文内查找仅检索当前文档的标题与正文，无需调用模型。重复使用同一查找词时会在核对文档仍可访问后复用命中位置。目标片段已显示时，浏览器直接定位。私有文档在另一会话归档或恢复后，翻页会继续读取同一 ID。 |
 | 流式体验 | 使用 POST + SSE 发送检索状态和依据。工作台默认在校验后显示结果，开启草稿预览后按浏览器绘制帧更新生成文本。连接空闲时发送注释心跳。用户可以停止当前任务、定位原文或导出本轮结果。 |
+| 运行状态 | 页面在前台定期更新状态，切回时立即检查。`/healthz` 异步探测依赖，复用 2 秒内的探测结果。容器使用 `/readyz` 即时检查索引。 [Spring MVC 异步响应](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-ann-async.html) |
 
 默认用 `qwen3-embedding:0.6b` 计算嵌入，用 `qwen2.5:1.5b` 生成。文档文本、向量和问题由部署环境内的 Chroma 与 Ollama 处理。GitHub 用于身份验证。引用编号校验可减少无依据回答，语义正确性仍应通过原文核对。
 
@@ -312,7 +324,7 @@ v1.6.0 将同一空间内并发到达、检索文本完全相同的冷缓存请�
 
 ```bash
 mvn -B -ntp verify
-node check/runtime.mjs target/ai-knowledge-bot-2.15.0.jar
+node check/runtime.mjs target/ai-knowledge-bot-2.16.0.jar
 node check/storage.mjs
 node check/smoke.mjs http://localhost:8080
 node check/evaluate.mjs http://localhost:8080
@@ -386,10 +398,12 @@ v2.14.0 用真实 Chroma 复现了另一个会话在两次列表读取之间归�
 
 v2.15.0 在 30 份文档、共 4,690 段的同一测试索引上，从冷缓存开始重复 5 次单文档小节编号查找。两版结果一致，读取均为 1 次。元数据从全空间的 4,690 段、约 1.57 MB 缩小到所选文档的 180 段、约 60.8 KB。浏览器复测了全角高亮、引用定位，以及模型繁忙、HTTP 503 和流提前结束后的重试恢复。模拟生成把「超过 2%」改为「为 2% 时」，应用显示带引用的原文。
 
+v2.16.0 在真实 Chroma 与模拟 Ollama 上对比 12 个并发 `/healthz` 请求。两版的响应一致，Chroma 和 Ollama 各自收到的探测请求从 12 次降到 1 次。浏览器模拟了健康状态变差、后台停查和恢复到前台后的重新检查，并实测模型不可用时「仅搜原文」仍可定位和导出原词命中。模拟回答把「工作日 17:30」改成「每天 17:30」时，系统展示带引用的原文。
+
 | 接口 | 用途 |
 | --- | --- |
 | `GET /readyz` | 应用已接收请求且 Chroma 可达时返回 200。Docker 和网关用它判断索引服务是否就绪 |
-| `GET /healthz` | 分别报告 `indexReady`、`modelsReady` 和 `demoReady`。三项均为真时返回 200，关闭演示时 `demoReady` 为真 |
+| `GET /healthz` | 分别报告 `indexReady`、`modelsReady` 和 `demoReady`。三项均为真时返回 200，关闭演示时 `demoReady` 为真。依赖探测结果最长共享 2 秒 |
 | `GET /api/session` | 获取空间、登录状态和 CSRF 信息 |
 | `GET /api/workspaces/{demo\|private}/documents` | 列出当前空间的文档，客户端可用响应的 `ETag` 发送 `If-None-Match` |
 | `GET /api/workspaces/private/library` | 返回当前账号同次读取的 `active`、`archived` 两份列表和合计额度 `limit`，支持 `ETag` 和 `If-None-Match` |
@@ -433,6 +447,8 @@ SSE 事件包括 `status`、`sources`、`token`、`replace`、`done` 与 `failur
 已有依据的请求因模型繁忙或生成失败而返回原文摘录时，`done.outcome` 为 `excerpt`，同时附带 `done.fallback`。`modelBusy` 表示推理槽繁忙，`generationUnavailable` 表示生成接口失败或超时。引用编号来自该轮先前发送的 `sources`。
 
 `done.fallback` 为 `quantityMismatch` 或 `citationMismatch` 时，分别表示生成内容的数值条件或文档编号与引用冲突。此时 `done.outcome` 为 `excerpt`，`replace` 事件提供原文摘录。
+
+`search` 模式按原词命中时，`done.outcome` 为 `matched`。`done.fallback` 为 `embeddingBusyLiteral` 或 `embeddingUnavailableLiteral`，分别代表嵌入繁忙或不可用。`sources[].match` 给出原词在原文中的 UTF-16 偏移，`done.cited` 为空数组。
 
 `done.fallback` 为 `embeddingBusy` 或 `embeddingUnavailable` 时，表示语义检索降级为按完整编号查正文。根据命中和模式，`done.outcome` 可为 `excerpt`、`matched` 或 `insufficient`。
 
