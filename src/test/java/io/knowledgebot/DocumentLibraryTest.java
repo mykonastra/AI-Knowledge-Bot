@@ -4,6 +4,8 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -76,7 +78,8 @@ class DocumentLibraryTest {
         String identity = workspace + "\n" + title + "\n" + ChromaStore.sha256(bytes);
         String documentId = ChromaStore.sha256(identity.getBytes(StandardCharsets.UTF_8));
         var previous = new ChromaStore.IndexedDocument(documentId, title, 1, bytes.length, "now");
-        when(store.documents(workspace, documentId, 1)).thenReturn(List.of(previous));
+        when(store.findDocuments(workspace, "archive/github-101", List.of(documentId)))
+                .thenReturn(Map.of(documentId, new ChromaStore.LocatedDocument(workspace, previous)));
 
         assertThat(gate.run(() -> library.add(workspace, title, bytes))).isEqualTo(previous);
         assertThatThrownBy(() -> gate.run(() -> library.add("github-202", title, bytes)))
@@ -100,6 +103,36 @@ class DocumentLibraryTest {
 
         verify(store).delete(workspace, id);
         verifyNoInteractions(embeddings);
+    }
+
+    @Test
+    void archiveAndDeleteCanFinishWhileAnotherUploadAwaitsEmbeddings() throws Exception {
+        var embeddingStarted = new CountDownLatch(1);
+        var releaseEmbedding = new CountDownLatch(1);
+        when(embeddings.embed(anyList())).thenAnswer(invocation -> {
+            embeddingStarted.countDown();
+            if (!releaseEmbedding.await(8, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("The embedding was not released");
+            }
+            return List.of(new float[]{1f});
+        });
+        var archived = new ChromaStore.IndexedDocument("archive-me", "手册.md", 1, 16, "now");
+        var deleted = new ChromaStore.IndexedDocument("delete-me", "草稿.md", 1, 16, "now");
+        when(store.documents("github-202", archived.id(), 1)).thenReturn(List.of(archived));
+        when(store.documents("github-202", deleted.id(), 1)).thenReturn(List.of(deleted));
+        var upload = CompletableFuture.supplyAsync(() ->
+                library.add("github-101", "上传.md", "正在收录。".getBytes(StandardCharsets.UTF_8)), Thread::startVirtualThread);
+        try {
+            assertThat(embeddingStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            library.setArchived("github-202", archived.id(), true);
+            library.remove("github-202", deleted.id());
+            assertThat(upload.isDone()).isFalse();
+            verify(store).moveDocument("github-202", "archive/github-202", archived);
+            verify(store).delete("github-202", deleted.id());
+        } finally {
+            releaseEmbedding.countDown();
+        }
+        assertThat(upload.get(5, TimeUnit.SECONDS).title()).isEqualTo("上传.md");
     }
 
     @Test
@@ -133,6 +166,82 @@ class DocumentLibraryTest {
                         error -> assertThat(error.status()).isEqualTo(HttpStatus.CONFLICT))
                 .hasMessageContaining("含已归档文档");
         verifyNoInteractions(embeddings);
+    }
+
+    @Test
+    void archivedUploadUsesTheSameIdentityAndOnlyWritesToTheArchive() {
+        String workspace = "github-101";
+        String archive = "archive/" + workspace;
+        String title = "手册.md";
+        byte[] bytes = "等待审阅的内容。".getBytes(StandardCharsets.UTF_8);
+        when(embeddings.embed(anyList())).thenReturn(List.of(new float[]{1f}));
+
+        var document = library.addArchived(workspace, title, bytes);
+        when(store.findDocuments(workspace, archive, List.of(document.id())))
+                .thenReturn(Map.of(document.id(), new ChromaStore.LocatedDocument(archive, document)));
+
+        assertThat(library.addArchived(workspace, title, bytes)).isEqualTo(document);
+        assertThatThrownBy(() -> library.add(workspace, title, bytes))
+                .isInstanceOfSatisfying(ApiProblem.class, error -> assertThat(error.status()).isEqualTo(HttpStatus.CONFLICT))
+                .hasMessageContaining("已归档");
+        verify(embeddings).embed(anyList());
+        verify(store).upsert(eq(archive), eq(document), anyList(), anyList());
+        verify(store, never()).upsert(eq(workspace), any(), anyList(), anyList());
+    }
+
+    @Test
+    void replacementMovesBothVersionsOnceAndAllowsRollbackWithTheReversePair() {
+        String workspace = "github-101";
+        String archive = "archive/" + workspace;
+        var old = new ChromaStore.IndexedDocument("old", "手册.md", 1, 16, "before");
+        var candidate = new ChromaStore.IndexedDocument("candidate", "手册.md", 2, 32, "now");
+        Map<String, ChromaStore.LocatedDocument> before = Map.of(
+                "old", new ChromaStore.LocatedDocument(workspace, old),
+                "candidate", new ChromaStore.LocatedDocument(archive, candidate));
+        Map<String, ChromaStore.LocatedDocument> after = Map.of(
+                "old", new ChromaStore.LocatedDocument(archive, old),
+                "candidate", new ChromaStore.LocatedDocument(workspace, candidate));
+        when(store.findDocuments(workspace, archive, List.of("old", "candidate"))).thenReturn(before, after);
+        when(store.findDocuments(workspace, archive, List.of("candidate", "old"))).thenReturn(after);
+
+        gate.run(() -> {
+            library.replaceVersion(workspace, "old", "candidate");
+            library.replaceVersion(workspace, "old", "candidate");
+            library.replaceVersion(workspace, "candidate", "old");
+            return null;
+        });
+
+        verify(store).swapVersions(workspace, archive, old, candidate);
+        verify(store).swapVersions(workspace, archive, candidate, old);
+        verifyNoInteractions(embeddings);
+    }
+
+    @Test
+    void replacementRequiresTwoOwnedVersionsWithMatchingTitlesAndOppositeStates() {
+        String workspace = "github-101";
+        String archive = "archive/" + workspace;
+        var current = new ChromaStore.LocatedDocument(workspace,
+                new ChromaStore.IndexedDocument("old", "手册.md", 1, 16, "before"));
+        var activeCandidate = new ChromaStore.LocatedDocument(workspace,
+                new ChromaStore.IndexedDocument("candidate", "手册.md", 1, 16, "now"));
+        var unrelated = new ChromaStore.LocatedDocument(archive,
+                new ChromaStore.IndexedDocument("candidate", "其他文档.md", 1, 16, "now"));
+        when(store.findDocuments(workspace, archive, List.of("old", "candidate"))).thenReturn(
+                Map.of("old", current),
+                Map.of("old", current, "candidate", activeCandidate),
+                Map.of("old", current, "candidate", unrelated));
+
+        assertThatThrownBy(() -> library.replaceVersion(workspace, "old", "old"))
+                .isInstanceOfSatisfying(ApiProblem.class, error -> assertThat(error.status()).isEqualTo(HttpStatus.BAD_REQUEST));
+        assertThatThrownBy(() -> library.replaceVersion(workspace, "old", "candidate"))
+                .isInstanceOfSatisfying(ApiProblem.class, error -> assertThat(error.status()).isEqualTo(HttpStatus.NOT_FOUND));
+        assertThatThrownBy(() -> library.replaceVersion(workspace, "old", "candidate"))
+                .isInstanceOfSatisfying(ApiProblem.class, error -> assertThat(error.status()).isEqualTo(HttpStatus.CONFLICT))
+                .hasMessageContaining("状态已变化");
+        assertThatThrownBy(() -> library.replaceVersion(workspace, "old", "candidate"))
+                .isInstanceOfSatisfying(ApiProblem.class, error -> assertThat(error.status()).isEqualTo(HttpStatus.CONFLICT))
+                .hasMessageContaining("同名");
+        verify(store, never()).swapVersions(anyString(), anyString(), any(), any());
     }
 
     @Test

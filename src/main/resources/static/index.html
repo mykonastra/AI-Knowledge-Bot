@@ -43,6 +43,9 @@
                 </div>
             </div>
             <input id="file" type="file" accept=".md,.txt,.docx,.pdf,text/plain,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/pdf" multiple hidden>
+            <label class="upload-destination" id="upload-destination" hidden>
+                <input class="document-checkbox" id="upload-archived" type="checkbox">上传至归档
+            </label>
             <p class="library-hint" id="library-hint">正在加载文档列表。</p>
             <input class="document-filter" id="document-filter" type="search" aria-label="按文件名筛选文档"
                    placeholder="按文件名筛选" maxlength="140" hidden>
@@ -154,6 +157,7 @@
                     <button id="reader-jump-button" class="button small outline" type="submit">跳转</button>
                 </form>
                 <button id="reader-retry" class="button small outline reader-retry" type="button" hidden>重试读取</button>
+                <button id="reader-replace" class="button small outline reader-replace" type="button" hidden>替换在用版本</button>
             </div>
             <div class="sources" id="reader-parts"></div>
         </section>
@@ -166,6 +170,18 @@
     <form method="dialog" class="dialog-actions">
         <button class="button outline" value="cancel" autofocus>取消</button>
         <button class="button danger" value="delete">删除文档</button>
+    </form>
+</dialog>
+<dialog id="replacement-dialog" aria-labelledby="replacement-heading" aria-describedby="replacement-message">
+    <h2 id="replacement-heading">替换在用版本</h2>
+    <p id="replacement-message"></p>
+    <form method="dialog">
+        <label class="replacement-choice" for="replacement-target">要替换的在用版本</label>
+        <select id="replacement-target" required></select>
+        <div class="dialog-actions">
+            <button class="button outline" value="cancel" formnovalidate autofocus>取消</button>
+            <button class="button primary" value="replace">确认替换</button>
+        </div>
     </form>
 </dialog>
 <div id="announcement" class="visually-hidden" aria-live="polite"></div>

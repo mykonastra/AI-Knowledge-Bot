@@ -159,6 +159,63 @@ class ChromaStoreTest {
         }
     }
 
+    @Test
+    void versionLookupAndSwapScopeBothDocumentsAndUpdateOnlyMetadataInOneRequest() throws IOException {
+        var reads = new CopyOnWriteArrayList<String>();
+        var updates = new CopyOnWriteArrayList<String>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (path.endsWith("/collections")) {
+                json(exchange, 200, "{\"id\":\"" + OLD + "\"}");
+            } else if (path.endsWith("/get")) {
+                reads.add(body);
+                json(exchange, 200, """
+                        {"metadatas":[
+                          {"workspace":"github-101","document_id":"old","part":1,"parts":2},
+                          {"workspace":"archive/github-101","document_id":"new","part":1,"parts":1},
+                          {"workspace":"archive/github-202","document_id":"new","part":1,"parts":81},
+                          {"workspace":"github-101","document_id":"unrelated","part":1,"parts":2}
+                        ]}
+                        """);
+            } else if (path.endsWith("/update")) {
+                updates.add(body);
+                json(exchange, 200, "{}");
+            } else {
+                json(exchange, 500, "{}");
+            }
+        });
+        server.start();
+        try {
+            URI endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            var settings = new KnowledgeSettings(endpoint, false, 0.51, endpoint,
+                    new KnowledgeSettings.OAuth(false, null, null, null));
+            var store = new ChromaStore(settings, "test-embeddings");
+            var versions = store.findDocuments("github-101", "archive/github-101", List.of("old", "new"));
+            assertThat(versions).containsOnlyKeys("old", "new");
+            assertThat(versions.get("new").workspace()).isEqualTo("archive/github-101");
+            assertThat(versions.get("new").document().chunks()).isEqualTo(1);
+            var previous = store.indexVersion("github-101");
+            var otherWorkspace = store.indexVersion("github-202");
+            store.swapVersions("github-101", "archive/github-101", versions.get("old").document(), versions.get("new").document());
+            assertThat(store.indexVersion("github-101")).isNotEqualTo(previous);
+            assertThat(store.indexVersion("github-202")).isEqualTo(otherWorkspace);
+            assertThat(reads).hasSize(1);
+            assertThat(updates).hasSize(1);
+            var json = new ObjectMapper();
+            assertThat(json.readTree(reads.getFirst())).isEqualTo(json.readTree("""
+                    {"ids":["old-1","new-1"],"where":{"workspace":{"$in":["github-101","archive/github-101"]}},"include":["metadatas"]}
+                    """));
+            assertThat(json.readTree(updates.getFirst())).isEqualTo(json.readTree("""
+                    {"ids":["old-1","old-2","new-1"],
+                     "metadatas":[{"workspace":"archive/github-101"},{"workspace":"archive/github-101"},{"workspace":"github-101"}]}
+                    """));
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private void json(HttpExchange exchange, int status, String body) throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "application/json");

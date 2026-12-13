@@ -47,9 +47,10 @@ class AnswersTest {
                     URI.create("http://localhost:8080"), new KnowledgeSettings.OAuth(false, null, null, null)));
 
     @BeforeEach
-    void configureChatOptions() {
+    void configureModelsAndIndex() {
         when(chat.getOptions()).thenReturn(OllamaChatOptions.builder().model("test-chat-model")
                 .numPredict(240).seed(42).numThread(2).keepAlive("1m").build());
+        when(store.indexVersion(anyString())).thenReturn("current");
     }
 
     @Test
@@ -419,6 +420,26 @@ class AnswersTest {
         var events = events("P10 故障多久确认？", List.of(), Mode.ANSWER);
         assertThat(events.get(1).data().toString()).contains("45 分钟").doesNotContain("10 分钟内确认");
         assertThat(events.getLast().data().toString()).contains("outcome=answered");
+    }
+
+    @Test
+    void aVersionChangeBetweenVectorAndTextLookupDiscardsTheMixedSources() {
+        String workspace = "github-101";
+        when(store.hasDocuments(workspace, List.of())).thenReturn(true);
+        when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
+        when(store.indexVersion(workspace)).thenReturn("before", "after");
+        when(store.query(eq(workspace), eq(List.of()), any(float[].class), eq(8))).thenReturn(List.of(
+                new ChromaStore.Match("old", "值班.md", "ERR-301", 0, 1, "ERR-301 原规程。", 0.25)));
+        var exactCode = TextSearch.anyCode(List.of("err-302"));
+        when(store.findText(workspace, List.of(), exactCode, 16)).thenReturn(List.of(
+                new ChromaStore.Match("new", "值班.md", "ERR-302", 0, 2, "ERR-302 新规程。", Double.NaN)));
+
+        var result = events("ERR-301 和 ERR-302 怎么处理？", List.of(), Mode.ANSWER);
+
+        assertThat(result).extracting(ServerSentEvent::event).containsExactly("status", "failure");
+        assertThat(result.getLast().data().toString()).contains("status=409");
+        verify(store).findText(workspace, List.of(), exactCode, 16);
+        verifyNoInteractions(chat);
     }
 
     @Test

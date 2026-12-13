@@ -14,7 +14,7 @@
 
 在另一个标签页上传或删除文档后，可用列表旁的 **刷新** 同步当前空间。如果上次勾选的文档已全部移除，先重新勾选文档，或点击 **检索全部文档** 确认范围。
 
-更新制度文件时，先上传新版并确认已收录，再在同名文件中按入库时间和原文区分版本，将旧版移入 **归档**。归档文档可在 **已归档** 中查看或恢复，在恢复前不参与问答和检索。
+更新制度文件时，勾选 **上传至归档** 并上传同名新版。在 **已归档** 打开原文核对后，点击 **替换在用版本**。确认后新版进入检索范围，所选旧版同时归档。需要回滚时，打开归档的旧版并用同一操作替换当前版本。归档也可单独用于暂时移出检索范围。
 
 在 **仅搜原文** 中单独输入 `P1` 或 `ERR-302` 这类完整编号时，系统优先查正文索引，直接标出命中的编号。正文没有命中时，仍可通过语义检索查找相关章节。一次检索多个编号时，结果会同时列出已找到的片段和缺少依据的编号，导出文本也会保留这项信息。
 
@@ -119,9 +119,11 @@ docker compose ps
 </details>
 
 <details>
-<summary>查看同名文档更新与旧版归档</summary>
+<summary>查看上传审阅与同名版本切换</summary>
 
-![旧规程已出现在归档列表，精确查找仅展示新版 45 分钟时限](docs/images/document-archive.png)
+![核对归档新版的 45 分钟时限后，选择要替换的在用版本](docs/images/document-replacement.png)
+
+截图使用虚构发布规范和模拟登录账号。
 
 </details>
 
@@ -143,7 +145,7 @@ flowchart LR
     E -->|入库向量| C[(Chroma)]
     A -->|按空间查找问题向量| Q[短期向量缓存]
     Q -->|缓存未命中| E
-    A <-->|按空间及文档过滤，检索向量或正文| C
+    A <-->|按空间检索向量或正文，按片段更新版本状态| C
     A <-->|仅问答模式提交问题与片段| M[Spring AI · Ollama 生成模型]
     A -->|SSE 状态、依据、可选草稿与校验结果| U
 ```
@@ -151,7 +153,7 @@ flowchart LR
 | 环节 | 实现 |
 | --- | --- |
 | 文档入库 | Markdown 按标题切片并保留代码块边界。PDF 保留原页码，TXT 按文本切片。Word 读取正文、内置标题和表格文字，按小节引用。每份文档一次写入向量库，相同空间内重复上传同名同内容文件会复用原索引。 [WordprocessingML 文档结构](https://learn.microsoft.com/en-us/office/open-xml/word/structure-of-a-wordprocessingml-document) |
-| 可恢复归档 | 归档和恢复通过 Chroma 按片段 ID 更新检索范围。原文、片段 ID 和向量随文档保留。归档文档只能通过当前账号的归档接口访问，改变归档状态会让旧的精确查找游标失效。 [Chroma 更新记录](https://docs.trychroma.com/reference/chroma-api/record/update-records) |
+| 归档与版本切换 | 文档可直接上传至当前账号的归档。替换同名文档时，应用在一次 Chroma 请求中更新两份文档的检索范围。原文、片段 ID 和向量随文档保留。切换完成后，当前空间旧的精确查找游标失效。跨多个索引查询的检索若遇到版本变化，会提示重试。 [Chroma 更新记录](https://docs.trychroma.com/reference/chroma-api/record/update-records) |
 | 私有检索 | 服务端以 GitHub 数字用户 ID 确定空间，查询、列举、阅读与删除均带空间过滤。联合检索用文档 ID 限定范围，并复核 Chroma 返回的归属。私有请求遇到账号已切换或登录已过期的响应时，工作台重载会话并清除旧页面上的私有内容。公开样例空间只读。 [Chroma 元数据筛选](https://docs.trychroma.com/docs/querying-collections/metadata-filtering) |
 | 追问 | 用户选择承接的问答后，最多携带两个前文问题来补全省略的主题。当前问题明确指定编号时优先检索该编号。生成所引用的证据来自本轮检索。 |
 | 带依据的回答 | 语义检索使用余弦相似度筛选。遇到 P1、ERR-301 或 v1.2.0 这类编号时，先从候选片段或正文索引核对编号。多个编号共享的正文候选被填满时，最多单独补查 4 个尚未找到的编号。所选范围缺少编号依据时直接提示资料不足。应用核对引用编号、数字与时间单位、重复周期、时限方向和可识别的百分比阈值条件。发现改写冲突时显示原文摘录。 |
@@ -167,7 +169,7 @@ flowchart LR
 2. 从 `.env.example` 创建 `.env`，设置 `KB_OAUTH_ENABLED=true`、`GITHUB_OAUTH_CLIENT_ID` 和 `GITHUB_OAUTH_CLIENT_SECRET`，并在 `KB_ALLOWED_GITHUB_IDS` 填入逗号分隔的 GitHub 数字 ID。可在浏览器访问 `https://api.github.com/users/USERNAME`，将 `USERNAME` 替换为实际用户名后查看 `id`。
 3. 执行 `docker compose up -d`，用获准账号登录并进入 **私有空间**。支持批量选择 UTF-8 `.md`、`.txt`、Word `.docx` 和含文本层的 `.pdf`。一次最多选 30 份，每份最多 6 MB、72,000 个可提取字符，每空间最多收录 30 份，含已归档文档。扫描 PDF 需先做文字识别。
 
-上传中可点 **暂停后续**，等当前文件处理完再暂停。**继续与重试** 只提交未处理或暂时失败的文件。遇到格式或大小错误，按文件提示修正后重新选择。同一空间重传同名且内容相同的文件会复用已有索引，模型忙时也可以取回这条收录记录。
+上传中可点 **暂停后续**，等当前文件处理完再暂停。**继续与重试** 只提交未处理或暂时失败的文件，沿用这一批文件原来的上传位置。遇到格式或大小错误，按文件提示修正后重新选择。在同一空间和同一位置重复上传同名同内容的文件会复用已有索引，模型忙时也可以取回这条收录记录。
 
 队列保留在当前页面，切换知识空间后可返回继续。刷新页面或重新选择一批文件会清除旧队列。会话过期后请重新登录并选择未收录的文件。
 
@@ -194,7 +196,7 @@ flowchart LR
 
 对同一份包含 12 份文档的列表连续发出 20 次校验请求。v1.8.0 返回的列表响应体共 42,200 字节。v1.9.0 先核对访问权限和当前文档列表，确认列表无变化时返回 `304`，这 20 次请求的响应体共 0 字节。浏览器保留当前页面里的列表与勾选状态。 [Spring MVC 条件请求](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-caching.html)
 
-同一空间的重复问题可在 5 分钟内复用向量，缓存最多 64 条。缓存命中的语义检索和精确查找使用独立的并发额度，最多同时处理 8 个检索请求，仍从 Chroma 检索当前可访问的文档。计算嵌入和生成回答共用一个推理槽。应用将索引的新增和删除串行处理，切片解析、写入和删除在推理槽之外运行。
+同一空间的重复问题可在 5 分钟内复用向量，缓存最多 64 条。缓存命中的语义检索和精确查找使用独立的并发额度，最多同时处理 8 个检索请求，仍从 Chroma 检索当前可访问的文档。计算嵌入和生成回答共用一个推理槽。文档解析和嵌入在索引写锁之外运行，归档、版本切换及删除可以在另一个文档等待嵌入时完成。
 
 在同一台 Windows 11、Docker Desktop 环境以 CPU 测试。每组先预热一次，再以 8 并发发出 40 批，共 320 个请求。P95 统计成功返回原文的请求。
 
@@ -220,7 +222,7 @@ v1.6.0 将同一空间内并发到达、检索文本完全相同的冷缓存请�
 
 ```bash
 mvn -B -ntp verify
-node check/runtime.mjs target/ai-knowledge-bot-2.5.0.jar
+node check/runtime.mjs target/ai-knowledge-bot-2.6.0.jar
 node check/smoke.mjs http://localhost:8080
 node check/evaluate.mjs http://localhost:8080
 node check/benchmark.mjs http://localhost:8080 4 answer
@@ -231,7 +233,7 @@ node check/lookup-load.mjs http://localhost:8080 40 8 exact
 node check/lookup-load.mjs http://localhost:8080 20 8 search cold
 ```
 
-Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、文档解析、向量校验与复用、索引失败重试、范围隔离、精确翻页、SSE 分片、引用和时限校验。Node.js 20+ 的运行时检查使用 Docker 启动独立 Chroma 卷，用模拟 Ollama 验证冷启动、自动收录、模型参数、阈值校验和原文定位。GitHub CI 也运行该检查。冒烟和固定评估需启动完整服务并启用公开演示。评估脚本检查 10 道固定题，核对预期事实、引用、跨文档检索、高亮和资料不足时的拒答，并输出 JSON。
+Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、文档解析、向量校验与复用、索引失败重试、归档与版本切换、范围隔离、精确翻页、SSE 分片、引用和时限校验。Node.js 20+ 的运行时检查使用 Docker 启动独立 Chroma 卷，用模拟 Ollama 验证冷启动、自动收录、模型参数、阈值校验和原文定位。GitHub CI 也运行该检查。冒烟和固定评估需启动完整服务并启用公开演示。评估脚本检查 10 道固定题，核对预期事实、引用、跨文档检索、高亮和资料不足时的拒答，并输出 JSON。
 
 在 72 段的巡检样例中，测试逐页读取了全部命中，并验证了删除后的旧游标拒绝、两账号之间的隔离及浏览器翻页。文档栏、问答区和阅读器分别在桌面和 390、320 像素的窄屏下验证。
 
@@ -261,6 +263,10 @@ v2.5.0 在真实 Chroma 上通过模拟模型验证了回滚阈值。若生成�
 
 数值校验对回答和每条引用文本各做一次规范化。两次检索调度试验分别完成了每版 1,440 个热缓存请求，三轮 p95 中位数分别从 20 毫秒到 24 毫秒、从 27 毫秒到 45 毫秒。发行版采用经过并发验收的基线调度，并补充了共享嵌入完成后各请求并发检索的回归检查。最终镜像在单批 8 个并发的 1,440 个热缓存请求中全部完成，未出现繁忙响应。本次检索 p95 为 16 毫秒。
 
+v2.6.0 使用真实 Chroma 和模拟 OAuth、Ollama 复测了同名文档升级与回滚。精确查找依次返回 30、45、30 分钟的时限，待审版本只在归档可读，启用后旧游标失效。切换只发出一次 Chroma 元数据写入，重试同一操作没有追加写入，两个操作都未重新计算嵌入。另一账号读取归档原文或执行版本替换时收到 `404`。浏览器复测覆盖了桌面和 320 像素布局、归档预览、切换后保留所选检索范围、多个在用版本时显式选择，以及缺少上传回执时重试。
+
+在同一份 Chroma 索引上暂停模拟嵌入响应。v2.5.0 的另一账号执行归档和删除均返回 `429`，v2.6.0 两个操作在嵌入释放前均返回 `204`。集合已建立时，新文档上传的前置查询从 3 次降至 2 次。
+
 服务在启动 SSE 异步处理前写入安全响应头。每轮 8 个并发请求、共 1,040 个请求的本地复测中，修复前有 7 个响应头无法解析，修复后全部收到合法的 HTTP 响应。 [Spring Security HeaderWriterFilter](https://docs.spring.io/spring-security/site/docs/current/api/org/springframework/security/web/header/HeaderWriterFilter.html)
 
 | 接口 | 用途 |
@@ -272,9 +278,11 @@ v2.5.0 在真实 Chroma 上通过模拟模型验证了回滚阈值。若生成�
 | `GET /api/workspaces/{demo\|private}/documents/{id}/content` | 传入 `?part=55` 读取该片段所在页，省略 `part` 返回完整索引段落 |
 | `POST /api/workspaces/private/documents` | 上传文档，multipart 字段为 `file`。同一空间重传同名同内容文件时返回已收录记录 |
 | `GET /api/workspaces/private/documents/archived` | 列出当前账号的归档文档 |
+| `POST /api/workspaces/private/documents/archived` | 上传至归档，multipart 字段为 `file`。文件在归档中可预览，恢复或替换后可检索 |
 | `GET /api/workspaces/private/documents/archived/{id}/content` | 读取已归档文档，可用 `part` 定位片段 |
 | `PUT /api/workspaces/private/documents/{id}/archive` | 将当前账号的文档移入归档 |
 | `DELETE /api/workspaces/private/documents/{id}/archive` | 恢复归档文档的检索资格 |
+| `PUT /api/workspaces/private/documents/{id}/replacement/{archivedId}` | 启用同名的归档文档并归档在用版本。成功返回 `204` |
 | `DELETE /api/workspaces/private/documents/{id}` | 永久删除当前账号的文档索引 |
 | `POST /api/workspaces/{demo\|private}/ask` | 接收问题、文档范围与查询方式，返回 SSE |
 

@@ -148,10 +148,20 @@ final class KnowledgeController {
     @PostMapping(path = PRIVATE_DOCUMENT_PATH, consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     ChromaStore.IndexedDocument upload(@RequestParam("file") MultipartFile file, Authentication authentication) throws IOException {
         String workspace = access.workspace("private", authentication);
+        return library.add(workspace, file.getOriginalFilename(), documentBytes(file));
+    }
+
+    @PostMapping(path = PRIVATE_DOCUMENT_PATH + "/archived", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    ChromaStore.IndexedDocument uploadArchived(@RequestParam("file") MultipartFile file, Authentication authentication) throws IOException {
+        String workspace = access.workspace("private", authentication);
+        return library.addArchived(workspace, file.getOriginalFilename(), documentBytes(file));
+    }
+
+    private byte[] documentBytes(MultipartFile file) throws IOException {
         if (file.isEmpty()) {
             throw new ApiProblem(HttpStatus.UNPROCESSABLE_ENTITY, "请选择包含文本的文件。");
         }
-        return library.add(workspace, file.getOriginalFilename(), file.getBytes());
+        return file.getBytes();
     }
 
     @DeleteMapping(PRIVATE_DOCUMENT_PATH + "/{id}")
@@ -170,6 +180,13 @@ final class KnowledgeController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     void restore(@PathVariable @Pattern(regexp = DOCUMENT_ID) String id, Authentication authentication) {
         library.setArchived(access.workspace("private", authentication), id, false);
+    }
+
+    @PutMapping(PRIVATE_DOCUMENT_PATH + "/{id}/replacement/{archivedId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void replace(@PathVariable @Pattern(regexp = DOCUMENT_ID) String id,
+                 @PathVariable @Pattern(regexp = DOCUMENT_ID) String archivedId, Authentication authentication) {
+        library.replaceVersion(access.workspace("private", authentication), id, archivedId);
     }
 
     @PostMapping(path = "/api/workspaces/{scope}/ask", consumes = MediaType.APPLICATION_JSON_VALUE,

@@ -24,6 +24,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -188,6 +189,27 @@ class WorkspaceSecurityTest {
         verify(library).setArchived("github-101", id, true);
         verify(library).setArchived("github-202", id, false);
         mvc.perform(get("/api/workspaces/private/documents/archived")).andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void archivedUploadAndReplacementRequireCsrfAndUseTheAuthenticatedAccount() throws Exception {
+        String id = "a".repeat(64);
+        String candidate = "b".repeat(64);
+        var file = new MockMultipartFile("file", "notes.txt", "text/plain", new byte[]{65});
+        String upload = "/api/workspaces/private/documents/archived";
+        String replace = "/api/workspaces/private/documents/{id}/replacement/{archivedId}";
+        mvc.perform(multipart(upload).file(file).with(github(101))).andExpect(status().isForbidden());
+        mvc.perform(put(replace, id, candidate).with(github(101))).andExpect(status().isForbidden());
+        mvc.perform(put(replace, id, "invalid").with(csrf()).with(github(101))).andExpect(status().isBadRequest());
+        mvc.perform(put(replace, id, candidate).with(csrf()).with(github(303))).andExpect(status().isForbidden());
+        verifyNoInteractions(library);
+
+        mvc.perform(multipart(upload + "?owner=202").file(file).with(csrf()).with(github(101)))
+                .andExpect(status().isOk());
+        mvc.perform(put(replace + "?owner=101", id, candidate).with(csrf()).with(github(202)))
+                .andExpect(status().isNoContent());
+        verify(library).addArchived(eq("github-101"), eq("notes.txt"), any(byte[].class));
+        verify(library).replaceVersion("github-202", id, candidate);
     }
 
     @Test

@@ -32,7 +32,8 @@ final class DocumentLibrary implements ApplicationRunner {
     private final EmbeddingModel embeddings;
     private final InferenceGate inference;
     private final KnowledgeSettings settings;
-    // Keep quota checks and Chroma mutations serialized independently of model work.
+    // Only uploads can add documents. Archive, restore and replace preserve the combined quota.
+    private final Semaphore uploads = new Semaphore(1);
     private final Semaphore writes = new Semaphore(1);
     private volatile Thread demoIndexer;
     private volatile boolean demoIndexed;
@@ -105,7 +106,8 @@ final class DocumentLibrary implements ApplicationRunner {
 
     List<ChromaStore.IndexedDocument> list(String workspace) {
         return store.documents(workspace, null, DOCUMENT_LIMIT).stream()
-                .sorted(Comparator.comparing(ChromaStore.IndexedDocument::title)).toList();
+                .sorted(Comparator.comparing(ChromaStore.IndexedDocument::title)
+                        .thenComparing(ChromaStore.IndexedDocument::id)).toList();
     }
 
     List<ChromaStore.IndexedDocument> archived(String workspace) {
@@ -130,38 +132,60 @@ final class DocumentLibrary implements ApplicationRunner {
     }
 
     ChromaStore.IndexedDocument add(String workspace, String originalName, byte[] bytes) {
+        return add(workspace, originalName, bytes, false);
+    }
+
+    ChromaStore.IndexedDocument addArchived(String workspace, String originalName, byte[] bytes) {
+        return add(workspace, originalName, bytes, true);
+    }
+
+    private ChromaStore.IndexedDocument add(String workspace, String originalName, byte[] bytes, boolean archived) {
         String title = parser.title(originalName);
         String identity = workspace + "\n" + title + "\n" + ChromaStore.sha256(bytes);
         String docId = ChromaStore.sha256(identity.getBytes(StandardCharsets.UTF_8));
-        if (!writes.tryAcquire()) {
+        String archive = archiveWorkspace(workspace);
+        String target = archived ? archive : workspace;
+        if (!uploads.tryAcquire()) {
             // An acknowledged or retried upload can reuse an already committed document.
-            return store.documents(workspace, docId, 1).stream().findFirst().orElseThrow(DocumentLibrary::indexBusy);
+            return store.documents(target, docId, 1).stream().findFirst().orElseThrow(DocumentLibrary::indexBusy);
         }
         try {
-            return index(workspace, title, bytes, docId);
+            var existing = store.findDocuments(workspace, archive, List.of(docId)).get(docId);
+            if (existing != null) {
+                if (target.equals(existing.workspace())) {
+                    return existing.document();
+                }
+                throw new ApiProblem(HttpStatus.CONFLICT, archived
+                        ? "这份文档已在检索范围内，可从文档列表归档。"
+                        : "这份文档已归档，可从归档列表恢复。");
+            }
+            if (store.documentCount(workspace, archive, DOCUMENT_LIMIT) >= DOCUMENT_LIMIT) {
+                throw new ApiProblem(HttpStatus.CONFLICT, "此空间最多收录 30 份文档，含已归档文档。请先删除不再使用的文档。");
+            }
+            return index(target, title, bytes, docId);
         } finally {
-            writes.release();
+            uploads.release();
         }
     }
 
-    private ChromaStore.IndexedDocument index(String workspace, String title, byte[] bytes, String docId) {
-        var existing = store.documents(workspace, docId, 1);
-        if (!existing.isEmpty()) {
-            return existing.getFirst();
-        }
-        String archive = archiveWorkspace(workspace);
-        if (!store.documents(archive, docId, 1).isEmpty()) {
-            throw new ApiProblem(HttpStatus.CONFLICT, "这份文档已归档，可从归档列表恢复。");
-        }
-        if (store.documentCount(workspace, archive, DOCUMENT_LIMIT) >= DOCUMENT_LIMIT) {
-            throw new ApiProblem(HttpStatus.CONFLICT, "此空间最多收录 30 份文档，含已归档文档。请先删除不再使用的文档。");
-        }
+    private ChromaStore.IndexedDocument index(String target, String title, byte[] bytes, String docId) {
         var passages = parser.parse(title, bytes);
         var vectors = inference.run(() -> embed(title, passages));
         var document = new ChromaStore.IndexedDocument(docId, title, passages.size(), bytes.length, Instant.now().toString());
         // Compute every embedding before the single upsert, so indexing failures leave no partial document.
-        store.upsert(workspace, document, passages, vectors);
-        return document;
+        try {
+            // Wait for an in-flight storage mutation without holding the model slot.
+            writes.acquire();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw indexBusy();
+        }
+        try {
+            store.upsert(target, document, passages, vectors);
+            return document;
+        } finally {
+            writes.release();
+        }
     }
 
     private List<float[]> embed(String title, List<DocumentParser.Passage> passages) {
@@ -202,6 +226,37 @@ final class DocumentLibrary implements ApplicationRunner {
             } else if (store.documents(destination, docId, 1).isEmpty()) {
                 throw notFound();
             }
+        } finally {
+            writes.release();
+        }
+    }
+
+    void replaceVersion(String workspace, String currentId, String replacementId) {
+        if (currentId.equals(replacementId)) {
+            throw new ApiProblem(HttpStatus.BAD_REQUEST, "请选择不同的文档版本。");
+        }
+        if (!writes.tryAcquire()) {
+            throw indexBusy();
+        }
+        try {
+            String archive = archiveWorkspace(workspace);
+            var documents = store.findDocuments(workspace, archive, List.of(currentId, replacementId));
+            var current = documents.get(currentId);
+            var replacement = documents.get(replacementId);
+            if (current == null || replacement == null) {
+                throw notFound();
+            }
+            if (!current.document().title().equals(replacement.document().title())) {
+                throw new ApiProblem(HttpStatus.CONFLICT, "只能使用同名的归档文档替换在用版本。");
+            }
+            // A retry after the response was lost already has the requested documents in place.
+            if (archive.equals(current.workspace()) && workspace.equals(replacement.workspace())) {
+                return;
+            }
+            if (!workspace.equals(current.workspace()) || !archive.equals(replacement.workspace())) {
+                throw new ApiProblem(HttpStatus.CONFLICT, "文档版本状态已变化，请刷新列表后重试。");
+            }
+            store.swapVersions(workspace, archive, current.document(), replacement.document());
         } finally {
             writes.release();
         }

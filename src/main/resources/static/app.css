@@ -71,6 +71,7 @@ h1, h2, p { margin: 0; }
 .document-count:empty { display: none; }
 .library-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 2px; margin-left: auto; }
 .library-action { color: var(--blue); font-size: 12px; padding: 4px 5px; }
+.upload-destination { display: flex; align-items: center; gap: 7px; width: fit-content; margin: 9px 8px 0; color: var(--deep); font-size: 12px; cursor: pointer; }
 .library-hint, .library-status { margin: 9px 8px 0; color: var(--muted); font-size: 12px; }
 .library-status[data-error="true"] { color: var(--red); }
 .document-list { display: grid; gap: 3px; padding: 0; margin: 9px 0 0; list-style: none; }
@@ -205,7 +206,7 @@ label.document-select { cursor: pointer; }
 .reader-jump { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); }
 .reader-jump input { width: 64px; padding: 5px 6px; border: 1px solid var(--line); border-radius: 6px; font: inherit; color: var(--ink); background: var(--paper); }
 .reader-controls button:disabled { opacity: .55; }
-.reader-retry { justify-self: start; }
+.reader-retry, .reader-replace { justify-self: start; }
 .evidence .reader-title { font-size: 17px; overflow-wrap: anywhere; }
 .reader-passage { scroll-margin-top: 12px; }
 .passage-link { margin-top: 8px; }
@@ -215,6 +216,8 @@ dialog { color: var(--ink); border: 1px solid var(--line); border-radius: 12px; 
 dialog::backdrop { background: #15264070; }
 dialog h2 { font-size: 18px; margin-bottom: 8px; }
 dialog p { color: var(--muted); overflow-wrap: anywhere; }
+.replacement-choice { display: block; margin: 16px 0 6px; font-size: 13px; }
+#replacement-target { width: 100%; padding: 7px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); color: var(--ink); font: inherit; font-size: 13px; }
 .dialog-actions { margin-top: 16px; display: flex; justify-content: flex-end; gap: 8px; }
 .button.danger { color: white; background: var(--red); }
 .button.danger:hover { background: #782222; color: white; }

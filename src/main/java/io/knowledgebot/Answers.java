@@ -120,6 +120,17 @@ final class Answers {
         return Mono.fromCallable(() -> inference.lookup(operation)).subscribeOn(Schedulers.boundedElastic());
     }
 
+    private Mono<Retrieval> lookupStableIndex(String workspace, Supplier<Retrieval> operation) {
+        return lookup(() -> {
+            String version = store.indexVersion(workspace);
+            var found = operation.get();
+            if (!version.equals(store.indexVersion(workspace))) {
+                throw new ApiProblem(HttpStatus.CONFLICT, "文档在检索期间发生变化，请重试。");
+            }
+            return found;
+        });
+    }
+
     private Retrieval findOriginal(String workspace, String phrase, List<String> documentIds, String cursor) {
         TextSearch criterion = TextSearch.exact(phrase);
         String scope = String.join(",", documentIds.stream().sorted().toList());
@@ -178,7 +189,8 @@ final class Answers {
         var semantic = embeddings.embedIfNeeded(workspace, question,
                         () -> inference.lookup(() -> store.hasDocuments(workspace, documentIds)))
                 .subscribeOn(Schedulers.boundedElastic())
-                .flatMap(vector -> lookup(() -> vectorMatches(workspace, question, documentIds, requestedCodes, vector)))
+                .flatMap(vector -> lookupStableIndex(workspace,
+                        () -> vectorMatches(workspace, question, documentIds, requestedCodes, vector)))
                 .switchIfEmpty(Mono.just(new Retrieval(List.of(), requestedCodes)))
                 .onErrorResume(QueryEmbeddings.Unavailable.class, error -> {
                     ApiProblem busy = error.getCause() instanceof ApiProblem problem
@@ -187,7 +199,7 @@ final class Answers {
                         return Mono.error(busy == null ? error : busy);
                     }
                     String fallback = busy == null ? "embeddingUnavailable" : "embeddingBusy";
-                    return lookup(() -> fallbackForCodes(workspace, documentIds, requestedCodes, fallback));
+                    return lookupStableIndex(workspace, () -> fallbackForCodes(workspace, documentIds, requestedCodes, fallback));
                 });
         if (mode == Mode.SEARCH && requestedCodes.contains(context.question().toLowerCase(Locale.ROOT))) {
             var criterion = TextSearch.exact(context.question());

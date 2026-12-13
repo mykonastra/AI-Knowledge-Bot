@@ -6,7 +6,6 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HexFormat;
@@ -45,6 +44,7 @@ final class ChromaStore {
     }
 
     record IndexedDocument(String id, String title, int chunks, long bytes, String indexedAt) {}
+    record LocatedDocument(String workspace, IndexedDocument document) {}
     record DocumentContent(IndexedDocument document, List<DocumentParser.Passage> passages) {}
     record Match(String documentId, String title, String section, int page, int part, String text, double distance) {}
     record TextPage(List<Match> matches, boolean hasMore) {}
@@ -59,6 +59,22 @@ final class ChromaStore {
             }
         }
         return documents;
+    }
+
+    Map<String, LocatedDocument> findDocuments(String workspace, String archive, List<String> documentIds) {
+        var ids = documentIds.stream().map(id -> passageId(id, 1)).toList();
+        var scope = Map.of("workspace", Map.of("$in", List.of(workspace, archive)));
+        JsonNode rows = postToCollection("/get", Map.of("ids", ids, "where", scope, "include", List.of("metadatas")));
+        Map<String, LocatedDocument> found = new HashMap<>();
+        for (JsonNode row : rows.path("metadatas")) {
+            String location = row.path("workspace").asText();
+            String docId = row.path("document_id").asText();
+            if ((workspace.equals(location) || archive.equals(location))
+                    && row.path("part").asInt() == 1 && documentIds.contains(docId)) {
+                found.put(docId, new LocatedDocument(location, indexedDocument(row)));
+            }
+        }
+        return found;
     }
 
     int documentCount(String workspace, String archive, int limit) {
@@ -174,12 +190,30 @@ final class ChromaStore {
     }
 
     void moveDocument(String workspace, String destination, IndexedDocument document) {
+        List<String> ids = new ArrayList<>();
+        List<Map<String, String>> metadata = new ArrayList<>();
+        appendWorkspaceChange(document, destination, ids, metadata);
+        update(workspace, "/update", Map.of("ids", ids, "metadatas", metadata));
+    }
+
+    void swapVersions(String workspace, String archive, IndexedDocument current, IndexedDocument replacement) {
+        List<String> ids = new ArrayList<>();
+        List<Map<String, String>> metadata = new ArrayList<>();
+        appendWorkspaceChange(current, archive, ids, metadata);
+        appendWorkspaceChange(replacement, workspace, ids, metadata);
+        update(workspace, "/update", Map.of("ids", ids, "metadatas", metadata));
+    }
+
+    private void appendWorkspaceChange(IndexedDocument document, String destination,
+                                       List<String> ids, List<Map<String, String>> metadata) {
         if (document.chunks() < 1 || document.chunks() > DocumentParser.MAX_CHUNKS) {
             throw new ApiProblem(HttpStatus.CONFLICT, "文档索引的片段数量无效，请重新收录文档。");
         }
-        var ids = IntStream.rangeClosed(1, document.chunks()).mapToObj(part -> passageId(document.id(), part)).toList();
-        var metadata = Collections.nCopies(ids.size(), Map.of("workspace", destination));
-        update(workspace, "/update", Map.of("ids", ids, "metadatas", metadata));
+        var change = Map.of("workspace", destination);
+        for (int part = 1; part <= document.chunks(); part++) {
+            ids.add(passageId(document.id(), part));
+            metadata.add(change);
+        }
     }
 
     String indexVersion(String workspace) {

@@ -8,6 +8,7 @@ const ui = {
     exportSession: byId('export-session'),
     list: byId('document-list'), file: byId('file'), count: byId('document-count'),
     upload: byId('upload'), refreshLibrary: byId('library-refresh'), selectionRequired: byId('selection-required'),
+    uploadDestination: byId('upload-destination'), uploadArchived: byId('upload-archived'),
     libraryStatus: byId('library-status'), reachability: byId('reachability'),
     filter: byId('document-filter'), uploadErrors: byId('upload-errors'),
     uploadActions: byId('upload-actions'), resumeUploads: byId('resume-uploads'), pauseUploads: byId('pause-uploads'),
@@ -16,7 +17,7 @@ const ui = {
     readerTitle: byId('reader-title'), readerStatus: byId('reader-status'), readerParts: byId('reader-parts'),
     readerNav: byId('reader-nav'), readerPrevious: byId('reader-previous'), readerNext: byId('reader-next'),
     readerJump: byId('reader-jump'), readerJumpPart: byId('reader-jump-part'),
-    readerJumpButton: byId('reader-jump-button'), readerRetry: byId('reader-retry')
+    readerJumpButton: byId('reader-jump-button'), readerRetry: byId('reader-retry'), readerReplace: byId('reader-replace')
 };
 const state = {
     session: null, scope: null, documentIds: new Set(), documents: [], turns: [], active: null,
@@ -153,9 +154,11 @@ function updateComposer() {
     byId('reset-chat').disabled = state.turns.length === 0;
     ui.exportSession.hidden = !state.turns.some(turn => !turn.exportButton.hidden);
     ui.upload.disabled = !canWriteDocument();
+    ui.uploadArchived.disabled = ui.upload.disabled;
     ui.refreshLibrary.disabled = !visibleScope() || state.loading || state.writing || !!state.active;
     ui.selectionRequired.hidden = !state.selectionRequired;
     updateUploadControls();
+    if (state.reader) updateReplacementControl(state.reader);
 }
 
 function setFollowup(previousQuestions) {
@@ -198,6 +201,7 @@ function renderLibrary(redrawDocuments = true) {
     byId('demo-tab').setAttribute('aria-pressed', String(state.scope === 'demo'));
     byId('private-tab').setAttribute('aria-pressed', String(state.scope === 'private'));
     ui.upload.hidden = state.scope !== 'private' || !state.session?.privateAccess;
+    ui.uploadDestination.hidden = ui.upload.hidden;
     ui.archivePanel.hidden = ui.upload.hidden;
     ui.refreshLibrary.hidden = !visibleScope();
     ui.count.textContent = visibleScope() && !state.loading ? String(state.documents.length) : '';
@@ -231,7 +235,7 @@ function renderDocuments() {
     }
     const names = new Map();
     for (const doc of state.documents) names.set(doc.title, (names.get(doc.title) ?? 0) + 1);
-    for (const doc of filtered) ui.list.append(documentRow(doc, { showDate: names.get(doc.title) > 1 }));
+    for (const doc of filtered) ui.list.append(documentRow(doc, { distinguishVersion: names.get(doc.title) > 1 }));
     byId('document-empty').hidden = !query || filtered.length > 0;
     renderSelection();
 }
@@ -251,7 +255,14 @@ function renderSelection() {
     updateComposer();
 }
 
-function documentRow(doc, { archived = false, showDate = false } = {}) {
+function indexedAtLabel(doc, distinguishVersion) {
+    const timestamp = new Date(doc.indexedAt);
+    const date = Number.isFinite(timestamp.getTime()) ? indexingDate.format(timestamp) : '';
+    if (!distinguishVersion) return date;
+    return [date, doc.id.slice(0, 8)].filter(Boolean).join(' · ');
+}
+
+function documentRow(doc, { archived = false, distinguishVersion = false } = {}) {
     const row = create('li', 'document-item');
     const label = create(archived ? 'span' : 'label', 'document-select');
     if (!archived) {
@@ -268,9 +279,9 @@ function documentRow(doc, { archived = false, showDate = false } = {}) {
     }
     const caption = create('span', 'document-caption');
     caption.append(create('span', 'file-name', doc.title));
-    const timestamp = new Date(doc.indexedAt);
-    if ((archived || showDate) && Number.isFinite(timestamp.getTime())) {
-        caption.append(create('span', 'document-indexed-at', indexingDate.format(timestamp)));
+    if (archived || distinguishVersion) {
+        const label = indexedAtLabel(doc, distinguishVersion);
+        if (label) caption.append(create('span', 'document-indexed-at', label));
     }
     label.title = `${doc.title}（${doc.chunks} 段）`;
     label.append(caption);
@@ -312,7 +323,7 @@ function clearArchive() {
 }
 
 async function loadArchivedDocuments() {
-    if (state.scope !== 'private' || !state.session?.privateAccess || !ui.archivePanel.open) return;
+    if (state.scope !== 'private' || !state.session?.privateAccess || !ui.archivePanel.open) return true;
     const version = ++state.archiveVersion;
     ui.archiveStatus.dataset.error = 'false';
     ui.archiveStatus.textContent = '正在读取归档…';
@@ -323,6 +334,7 @@ async function loadArchivedDocuments() {
         ui.archiveList.replaceChildren(...documents.map(doc => documentRow(doc, { archived: true })));
         ui.archiveStatus.textContent = documents.length ? '' : '暂无归档文档。';
         if (state.reader?.archived && !documents.some(doc => doc.id === state.reader.id)) closeReader();
+        return true;
     } catch (error) {
         if (version !== state.archiveVersion) return;
         if (error.status === 401 || error.status === 403) {
@@ -331,6 +343,7 @@ async function loadArchivedDocuments() {
         }
         ui.archiveStatus.dataset.error = 'true';
         ui.archiveStatus.textContent = error.message;
+        return false;
     }
 }
 
@@ -381,8 +394,9 @@ async function loadDocuments() {
 async function refreshDocumentLists() {
     const scope = state.scope;
     const result = await loadDocuments();
-    if (result) await loadArchivedDocuments();
-    return state.scope === scope && result;
+    if (!result || state.scope !== scope) return false;
+    const archived = await loadArchivedDocuments();
+    return archived && state.scope === scope ? result : false;
 }
 
 function clearTurns() {
@@ -768,7 +782,7 @@ function openReader(id, title, part, origin, { source = null, archived = false, 
     closeReader();
     const reader = {
         id, origin, archived, resolveArchive, highlight: source?.match ? source : null, controller: null,
-        previous: null, next: null, chunks: 0, summary: '', retry: null
+        previous: null, next: null, chunks: 0, summary: '', retry: null, document: null
     };
     state.reader = reader;
     ui.references.hidden = true;
@@ -790,6 +804,17 @@ function updateReaderControls(reader) {
     ui.readerJumpButton.disabled = busy;
     ui.readerRetry.hidden = reader.retry === null;
     ui.readerRetry.disabled = busy;
+    updateReplacementControl(reader);
+}
+
+function replacementCandidates(reader) {
+    if (!reader?.archived || !reader.document || state.scope !== 'private') return [];
+    return state.documents.filter(doc => doc.id !== reader.id && doc.title === reader.document.title);
+}
+
+function updateReplacementControl(reader) {
+    ui.readerReplace.hidden = replacementCandidates(reader).length === 0;
+    ui.readerReplace.disabled = !!reader.controller || !canWriteDocument();
 }
 
 function focusReaderPart(part) {
@@ -835,6 +860,7 @@ async function loadReaderPage(reader, part, locate = false) {
         const { document: loaded, passages } = await response.json();
         if (state.reader !== reader || reader.controller !== controller) return;
         reader.archived = archived;
+        reader.document = loaded;
         const first = passages[0].part;
         const last = passages.at(-1).part;
         reader.chunks = loaded.chunks;
@@ -872,6 +898,7 @@ async function loadReaderPage(reader, part, locate = false) {
                 reader.previous = null;
                 reader.next = null;
                 reader.chunks = 0;
+                reader.document = null;
                 reader.highlight = null;
                 ui.readerParts.replaceChildren();
             }
@@ -1131,6 +1158,41 @@ async function changeArchive(doc, archived) {
     });
 }
 
+function confirmReplacement() {
+    const reader = state.reader;
+    const candidates = replacementCandidates(reader);
+    if (!canWriteDocument() || !candidates.length || reader.controller) return;
+    const dialog = byId('replacement-dialog');
+    const select = byId('replacement-target');
+    byId('replacement-message').textContent = `启用归档的「${reader.document.title}」。所选在用版本将归档。`;
+    select.replaceChildren(...candidates.map(doc =>
+        new Option(indexedAtLabel(doc, candidates.length > 1) || '收录时间未知', doc.id)));
+    if (candidates.length > 1) {
+        const placeholder = new Option('选择一个版本', '', true, true);
+        placeholder.disabled = true;
+        select.prepend(placeholder);
+        select.value = '';
+    }
+    dialog.returnValue = 'cancel';
+    dialog.addEventListener('close', () => {
+        if (dialog.returnValue !== 'replace' || state.reader !== reader || !select.value) return;
+        void replaceDocumentVersion(select.value, reader.document);
+    }, { once: true });
+    dialog.showModal();
+}
+
+async function replaceDocumentVersion(currentId, replacement) {
+    await writeDocument(async () => {
+        await requests(endpoint(`documents/${currentId}/replacement/${replacement.id}`), { method: 'PUT', headers: csrfHeaders() });
+        state.listTag = null;
+        if (state.documentIds.delete(currentId)) state.documentIds.add(replacement.id);
+        applyDocumentList(state.documents.map(doc => doc.id === currentId ? replacement : doc));
+        clearTurns();
+        renderLibrary();
+        return { message: '版本已替换，原版本已归档。' };
+    });
+}
+
 function confirmDelete(doc) {
     if (state.active || state.writing) {
         libraryMessage('请等当前操作结束后再删除文档。', true);
@@ -1157,6 +1219,7 @@ function confirmDelete(doc) {
 async function runUploadBatch(batch) {
     await writeDocument(async () => {
         const queue = batch.items.filter(item => item.file);
+        const collection = batch.archived ? 'documents/archived' : 'documents';
         batch.running = true;
         batch.pauseRequested = false;
         let sessionExpired = false;
@@ -1172,13 +1235,15 @@ async function runUploadBatch(batch) {
                     }
                     const form = new FormData();
                     form.append('file', item.file);
-                    await requests(endpoint('documents'), { method: 'POST', headers: csrfHeaders(), body: form });
+                    const response = await requests(endpoint(collection), { method: 'POST', headers: csrfHeaders(), body: form });
+                    const confirmation = await response.json();
+                    if (!confirmation?.id) throw new Error('缺少文档收录记录');
                     item.status = 'indexed';
                     item.error = null;
                     item.file = null;
                 } catch (error) {
                     item.status = 'failed';
-                    item.error = error.status ? error.message : '网络连接中断，可重试此文件。';
+                    item.error = error.status ? error.message : '未收到完整的收录回执，可重试此文件。';
                     if (error.status === 401 || error.status === 403) {
                         sessionExpired = true;
                         for (const entry of batch.items) entry.file = null;
@@ -1197,7 +1262,7 @@ async function runUploadBatch(batch) {
         const indexed = batch.items.filter(item => item.status === 'indexed').length;
         const failures = batch.items.filter(item => item.status === 'failed').length;
         const pending = batch.items.length - indexed - failures;
-        const counts = [`已收录 ${indexed} 份`];
+        const counts = [`${batch.archived ? '已归档' : '已收录'} ${indexed} 份`];
         if (failures) counts.push(`失败 ${failures} 份`);
         if (pending) counts.push(`未处理 ${pending} 份`);
         const action = sessionExpired ? '请重新登录后选取未收录文件。' : batch.pauseRequested && pending ? '已暂停。' : '';
@@ -1247,10 +1312,12 @@ ui.readerRetry.addEventListener('click', () => {
     const reader = state.reader;
     if (reader?.retry) void loadReaderPage(reader, reader.retry.part, reader.retry.locate);
 });
+ui.readerReplace.addEventListener('click', confirmReplacement);
 ui.filter.addEventListener('input', renderDocuments);
 ui.archivePanel.addEventListener('toggle', () => void loadArchivedDocuments());
 ui.refreshLibrary.addEventListener('click', async () => {
     if (ui.refreshLibrary.disabled) return;
+    libraryMessage('');
     const result = await refreshDocumentLists();
     if (result) libraryMessage(result === 'unchanged' ? '文档列表已是最新。' : '文档列表已刷新。');
 });
@@ -1279,7 +1346,7 @@ ui.file.addEventListener('change', () => {
     }
     const batch = {
         items: files.map(file => ({ name: file.name, file, status: 'pending', error: null })),
-        running: false, remaining: 0, pauseRequested: false, summary: null
+        archived: ui.uploadArchived.checked, running: false, remaining: 0, pauseRequested: false, summary: null
     };
     state.uploadBatch = batch;
     renderUploadErrors();
