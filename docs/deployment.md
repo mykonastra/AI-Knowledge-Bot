@@ -74,12 +74,12 @@ restore_files=(-f compose.yml -f compose.production.yml -f compose.restore.yml)
 docker compose "${restore_files[@]}" config --quiet &&
   docker compose "${restore_files[@]}" build app &&
   docker compose "${restore_files[@]}" stop app &&
-  docker compose "${restore_files[@]}" up -d --wait
+  docker compose "${restore_files[@]}" up -d
 ```
 
-切换后登录核对在用与归档文档数量，抽查两类原文，再发起一次语义检索并对照引用。保留原卷。需要回退时，先停止应用，再用原 Compose 文件组启动服务。 [Docker 卷备份和恢复](https://docs.docker.com/engine/storage/volumes/#back-up-restore-or-migrate-data-volumes)
+检查 `/readyz` 和 `/healthz` 返回 200 后，登录核对在用与归档文档数量，抽查两类原文，再发起一次语义检索并对照引用。保留原卷。需要回退时，先停止应用，再用原 Compose 文件组启动服务。 [Docker 卷备份和恢复](https://docs.docker.com/engine/storage/volumes/#back-up-restore-or-migrate-data-volumes)
 
 ```bash
 docker compose -f compose.yml -f compose.production.yml stop app &&
-  docker compose -f compose.yml -f compose.production.yml up -d --wait
+  docker compose -f compose.yml -f compose.production.yml up -d
 ```
