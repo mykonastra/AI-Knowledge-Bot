@@ -213,6 +213,22 @@ class WorkspaceSecurityTest {
     }
 
     @Test
+    void reextractingAnArchivedWordUploadRequiresTheUsersSessionAndCsrf() throws Exception {
+        String path = "/api/workspaces/private/documents/archived";
+        var file = new MockMultipartFile("file", "notes.docx", "application/octet-stream", new byte[]{65});
+        mvc.perform(multipart(path).file(file).param("reextract", "true").with(github(101)))
+                .andExpect(status().isForbidden());
+        mvc.perform(multipart(path).file(file).param("reextract", "true").with(csrf()))
+                .andExpect(status().isUnauthorized());
+        verifyNoInteractions(library);
+
+        mvc.perform(multipart(path).file(file).param("reextract", "true").param("owner", "202")
+                        .with(csrf()).with(github(101)))
+                .andExpect(status().isOk());
+        verify(library).reextractArchived(eq("github-101"), eq("notes.docx"), any(byte[].class));
+    }
+
+    @Test
     void readerToolsUseTheAuthenticatedScopeAndProtectPrivateSearchWithCsrf() throws Exception {
         String id = "a".repeat(64);
         String archived = "/api/workspaces/private/documents/archived/{id}";

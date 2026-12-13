@@ -172,28 +172,48 @@ final class DocumentLibrary implements ApplicationRunner {
     }
 
     ChromaStore.IndexedDocument add(String workspace, String originalName, byte[] bytes) {
-        return add(workspace, originalName, bytes, false);
+        return add(workspace, originalName, bytes, false, false);
     }
 
     ChromaStore.IndexedDocument addArchived(String workspace, String originalName, byte[] bytes) {
-        return add(workspace, originalName, bytes, true);
+        return add(workspace, originalName, bytes, true, false);
     }
 
-    private ChromaStore.IndexedDocument add(String workspace, String originalName, byte[] bytes, boolean archived) {
+    ChromaStore.IndexedDocument reextractArchived(String workspace, String originalName, byte[] bytes) {
+        return add(workspace, originalName, bytes, true, true);
+    }
+
+    private ChromaStore.IndexedDocument add(String workspace, String originalName, byte[] bytes,
+                                            boolean archived, boolean reextract) {
         String title = parser.title(originalName);
+        boolean word = parser.isDocx(title);
+        if (reextract && !word) {
+            throw new ApiProblem(HttpStatus.UNPROCESSABLE_ENTITY, "重新提取仅支持 Word DOCX 文件。");
+        }
         String identity = workspace + "\n" + title + "\n" + ChromaStore.sha256(bytes);
-        String docId = ChromaStore.sha256(identity.getBytes(StandardCharsets.UTF_8));
+        String legacyId = ChromaStore.sha256(identity.getBytes(StandardCharsets.UTF_8));
+        String docId = word
+                ? ChromaStore.sha256((identity + "\n" + DocxText.EXTRACTION_REVISION).getBytes(StandardCharsets.UTF_8))
+                : legacyId;
+        // Ordinary retries find older Word imports. Re-extraction creates or reuses the current revision.
+        var ids = word && !reextract ? List.of(docId, legacyId) : List.of(docId);
         String archive = archiveWorkspace(workspace);
         String target = archived ? archive : workspace;
-        if (!uploads.tryAcquire()) {
-            // An acknowledged or retried upload can reuse an already committed document.
-            return store.documents(target, docId, 1).stream().findFirst().orElseThrow(DocumentLibrary::indexBusy);
-        }
+        boolean uploadSlot = uploads.tryAcquire();
         try {
-            var existing = store.findDocuments(workspace, archive, List.of(docId)).get(docId);
-            if (existing != null) {
-                if (target.equals(existing.workspace())) {
+            var locations = store.findDocuments(workspace, archive, ids);
+            for (String id : ids) {
+                var existing = locations.get(id);
+                if (existing != null && target.equals(existing.workspace())) {
                     return existing.document();
+                }
+            }
+            if (!uploadSlot) {
+                throw indexBusy();
+            }
+            if (!locations.isEmpty()) {
+                if (reextract) {
+                    throw new ApiProblem(HttpStatus.CONFLICT, "这份 Word 文件已按当前规则收录到检索范围。");
                 }
                 throw new ApiProblem(HttpStatus.CONFLICT, archived
                         ? "这份文档已在检索范围内，可从文档列表归档。"
@@ -204,7 +224,9 @@ final class DocumentLibrary implements ApplicationRunner {
             }
             return index(target, title, bytes, docId);
         } finally {
-            uploads.release();
+            if (uploadSlot) {
+                uploads.release();
+            }
         }
     }
 

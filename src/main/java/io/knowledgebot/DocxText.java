@@ -1,10 +1,11 @@
 package io.knowledgebot;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.regex.Pattern;
 import java.util.zip.ZipFile;
 import javax.xml.XMLConstants;
@@ -13,6 +14,7 @@ import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
 
 final class DocxText {
+    static final String EXTRACTION_REVISION = "docx-v2";
     private static final int MAX_XML_BYTES = 8 * 1024 * 1024;
     private static final String WORD = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     private static final String WORD_STRICT = "http://purl.oclc.org/ooxml/wordprocessingml/main";
@@ -33,11 +35,7 @@ final class DocxText {
                     throw new IOException("Missing or oversized Word document part");
                 }
                 try (var stream = zip.getInputStream(part)) {
-                    byte[] xml = stream.readNBytes(MAX_XML_BYTES + 1);
-                    if (xml.length > MAX_XML_BYTES) {
-                        throw new IOException("Word document part exceeds its limit");
-                    }
-                    return parse(xml, textLimit);
+                    return parse(new LimitedXmlInput(stream), textLimit);
                 }
             }
         } finally {
@@ -45,12 +43,12 @@ final class DocxText {
         }
     }
 
-    private static List<Block> parse(byte[] content, int textLimit) throws XMLStreamException {
+    private static List<Block> parse(InputStream content, int textLimit) throws XMLStreamException {
         var factory = XMLInputFactory.newDefaultFactory();
         factory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
         factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
         factory.setProperty(XMLConstants.ACCESS_EXTERNAL_DTD, "");
-        var xml = factory.createXMLStreamReader(new ByteArrayInputStream(content));
+        var xml = factory.createXMLStreamReader(content);
         try {
             // A DTD is outside this format's body text and is rejected by nextTag.
             xml.nextTag();
@@ -86,7 +84,7 @@ final class DocxText {
                 case "p" -> readParagraph(xml);
                 case "tr" -> new Block(readRow(xml), false);
                 case "del", "moveFrom" -> {
-                    skipElement(xml);
+                    skipRestOfElement(xml);
                     yield null;
                 }
                 default -> null;
@@ -126,7 +124,7 @@ final class DocxText {
                     String level = xml.getAttributeValue(xml.getNamespaceURI(), "val");
                     heading |= level != null && level.length() == 1 && "012345678".contains(level);
                 }
-                case "drawing", "pict", "del", "moveFrom", "pPrChange" -> skipElement(xml);
+                case "drawing", "pict", "del", "moveFrom", "pPrChange" -> skipRestOfElement(xml);
                 default -> { }
             }
         }
@@ -140,8 +138,24 @@ final class DocxText {
             if (xml.isEndElement() && wordElement(xml, "tr")) {
                 return cells.stream().allMatch(String::isBlank) ? "" : String.join(" | ", cells);
             }
-            if (xml.isStartElement() && wordElement(xml, "tc")) {
-                cells.add(readCell(xml));
+            if (!xml.isStartElement() || !wordNamespace(xml)) {
+                continue;
+            }
+            switch (xml.getLocalName()) {
+                case "trPr" -> {
+                    if (hasDirectChild(xml, "del")) {
+                        skipRestOfElement(xml);
+                        return "";
+                    }
+                }
+                case "tc" -> {
+                    String text = readCell(xml);
+                    if (text != null) {
+                        cells.add(text);
+                    }
+                }
+                case "del", "moveFrom" -> skipRestOfElement(xml);
+                default -> { }
             }
         }
         throw new XMLStreamException("Incomplete Word table row");
@@ -159,6 +173,17 @@ final class DocxText {
                         if (!text.isEmpty()) text.append(' ');
                         text.append(paragraph);
                     }
+                } else if (wordElement(xml, "tcPr") || wordElement(xml, "trPr")) {
+                    String deletion = wordElement(xml, "tcPr") ? "cellDel" : "del";
+                    if (hasDirectChild(xml, deletion)) {
+                        // The property element is a direct child of the cell or nested row it describes.
+                        skipRestOfElement(xml);
+                        if (--depth == 0) {
+                            return null;
+                        }
+                    }
+                } else if (wordElement(xml, "del") || wordElement(xml, "moveFrom")) {
+                    skipRestOfElement(xml);
                 } else {
                     depth++;
                 }
@@ -169,7 +194,24 @@ final class DocxText {
         return text.toString();
     }
 
-    private static void skipElement(XMLStreamReader xml) throws XMLStreamException {
+    private static boolean hasDirectChild(XMLStreamReader xml, String name) throws XMLStreamException {
+        int depth = 1;
+        boolean found = false;
+        while (depth > 0 && xml.hasNext()) {
+            xml.next();
+            if (xml.isStartElement()) {
+                if (depth == 1 && wordElement(xml, name)) {
+                    found = true;
+                }
+                depth++;
+            } else if (xml.isEndElement()) {
+                depth--;
+            }
+        }
+        return found;
+    }
+
+    private static void skipRestOfElement(XMLStreamReader xml) throws XMLStreamException {
         int depth = 1;
         while (depth > 0 && xml.hasNext()) {
             xml.next();
@@ -185,5 +227,40 @@ final class DocxText {
     private static boolean wordNamespace(XMLStreamReader xml) {
         String namespace = xml.getNamespaceURI();
         return WORD.equals(namespace) || WORD_STRICT.equals(namespace);
+    }
+
+    private static final class LimitedXmlInput extends InputStream {
+        private final InputStream source;
+        private int remaining = MAX_XML_BYTES;
+
+        private LimitedXmlInput(InputStream source) {
+            this.source = source;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int value = source.read();
+            if (value != -1) {
+                consume(1);
+            }
+            return value;
+        }
+
+        @Override
+        public int read(byte[] bytes, int offset, int length) throws IOException {
+            Objects.checkFromIndexSize(offset, length, bytes.length);
+            int read = source.read(bytes, offset, Math.min(length, remaining + 1));
+            if (read > 0) {
+                consume(read);
+            }
+            return read;
+        }
+
+        private void consume(int read) throws IOException {
+            if (read > remaining) {
+                throw new IOException("Word document part exceeds its limit");
+            }
+            remaining -= read;
+        }
     }
 }

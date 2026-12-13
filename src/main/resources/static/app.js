@@ -9,6 +9,7 @@ const ui = {
     list: byId('document-list'), file: byId('file'), count: byId('document-count'),
     upload: byId('upload'), refreshLibrary: byId('library-refresh'), selectionRequired: byId('selection-required'),
     uploadDestination: byId('upload-destination'), uploadArchived: byId('upload-archived'),
+    uploadReextractChoice: byId('upload-reextract-choice'), uploadReextract: byId('upload-reextract'),
     libraryStatus: byId('library-status'), reachability: byId('reachability'),
     filter: byId('document-filter'), uploadErrors: byId('upload-errors'),
     uploadActions: byId('upload-actions'), resumeUploads: byId('resume-uploads'), pauseUploads: byId('pause-uploads'),
@@ -157,6 +158,8 @@ function updateComposer() {
     ui.exportSession.hidden = !state.turns.some(turn => !turn.exportButton.hidden);
     ui.upload.disabled = !canWriteDocument();
     ui.uploadArchived.disabled = ui.upload.disabled;
+    ui.uploadReextract.disabled = ui.upload.disabled;
+    ui.uploadReextractChoice.hidden = ui.uploadDestination.hidden || !ui.uploadArchived.checked;
     ui.refreshLibrary.disabled = !visibleScope() || state.loading || state.writing || !!state.active;
     ui.selectionRequired.hidden = !state.selectionRequired;
     updateUploadControls();
@@ -1338,7 +1341,9 @@ async function runUploadBatch(batch) {
                     }
                     const form = new FormData();
                     form.append('file', item.file);
-                    const response = await requests(endpoint(collection), { method: 'POST', headers: csrfHeaders(), body: form });
+                    const reextract = batch.reextract && /\.docx$/i.test(item.file.name);
+                    const path = reextract ? collection + '?reextract=true' : collection;
+                    const response = await requests(endpoint(path), { method: 'POST', headers: csrfHeaders(), body: form });
                     const confirmation = await response.json();
                     if (!confirmation?.id) throw new Error('缺少文档收录记录');
                     item.status = 'indexed';
@@ -1449,6 +1454,10 @@ byId('logout').addEventListener('click', async () => {
         announce(error.message);
     }
 });
+ui.uploadArchived.addEventListener('change', () => {
+    if (!ui.uploadArchived.checked) ui.uploadReextract.checked = false;
+    updateComposer();
+});
 ui.upload.addEventListener('click', () => ui.file.click());
 ui.file.addEventListener('change', () => {
     const files = [...ui.file.files];
@@ -1464,7 +1473,9 @@ ui.file.addEventListener('change', () => {
     }
     const batch = {
         items: files.map(file => ({ name: file.name, file, status: 'pending', error: null })),
-        archived: ui.uploadArchived.checked, running: false, remaining: 0, pauseRequested: false, summary: null
+        archived: ui.uploadArchived.checked,
+        reextract: ui.uploadArchived.checked && ui.uploadReextract.checked,
+        running: false, remaining: 0, pauseRequested: false, summary: null
     };
     state.uploadBatch = batch;
     renderUploadErrors();

@@ -171,6 +171,7 @@ flowchart LR
 | 环节 | 实现 |
 | --- | --- |
 | 文档入库 | Markdown 按标题切片并保留代码块边界。PDF 保留原页码，TXT 按文本切片。Word 读取正文、内置标题和表格文字，按小节引用。每份文档一次写入向量库，相同空间内重复上传同名同内容文件会复用原索引。 [WordprocessingML 文档结构](https://learn.microsoft.com/en-us/office/open-xml/word/structure-of-a-wordprocessingml-document) |
+| Word 修订 | 流式提取 Word 主文档，保留在用文字并过滤修订中删除的表格行和单元格。已有 Word 文件可用同一原件生成归档候选，审阅后再切换到检索范围。 [Word 表格行修订](https://learn.microsoft.com/fil-ph/dotnet/api/documentformat.openxml.wordprocessing.deleted?view=openxml-2.12.1) · [Word 表格单元格修订](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.celldeletion?view=openxml-3.0.1) |
 | 归档与版本切换 | 文档可直接上传至当前账号的归档。替换同名文档时，应用在一次 Chroma 请求中更新两份文档的检索范围。原文、片段 ID 和向量随文档保留。切换完成后，当前空间旧的精确查找游标失效。跨多个索引查询的检索若遇到版本变化，会提示重试。 [Chroma 更新记录](https://docs.trychroma.com/reference/chroma-api/record/update-records) |
 | 私有检索 | 服务端以 GitHub 数字用户 ID 确定空间，查询、列举、阅读与删除均带空间过滤。联合检索用文档 ID 限定范围，并复核 Chroma 返回的归属。私有请求遇到账号已切换或登录已过期的响应时，工作台重载会话并清除旧页面上的私有内容。公开样例空间只读。 [Chroma 元数据筛选](https://docs.trychroma.com/docs/querying-collections/metadata-filtering) |
 | 追问 | 用户选择承接的问答后，最多携带两个前文问题来补全省略的主题。当前问题明确指定编号时优先检索该编号。生成所引用的证据来自本轮检索。 |
@@ -188,6 +189,17 @@ flowchart LR
 2. 从 `.env.example` 创建 `.env`，设置 `KB_OAUTH_ENABLED=true`、`GITHUB_OAUTH_CLIENT_ID` 和 `GITHUB_OAUTH_CLIENT_SECRET`，并在 `KB_ALLOWED_GITHUB_IDS` 填入逗号分隔的 GitHub 数字 ID。可在浏览器访问 `https://api.github.com/users/USERNAME`，将 `USERNAME` 替换为实际用户名后查看 `id`。
 3. 执行 `docker compose up -d`，用获准账号登录并进入 **私有空间**。支持批量选择 UTF-8 `.md`、`.txt`、Word `.docx` 和含文本层的 `.pdf`。一次最多选 30 份，每份最多 6 MB、72,000 个可提取字符，每空间最多收录 30 份，含已归档文档。扫描 PDF 需先做文字识别。
 
+若旧索引中保留了 Word 的表格删除修订，勾选 **上传至归档** 下的 **重新提取 Word 文件**，上传同一个 DOCX 原件。打开 **已归档** 核对新提取的内容，再选择 **替换在用版本**。同一原件在同一提取版本内的重试会复用收录记录。
+
+<details>
+<summary>查看 Word 原件重新提取后的归档候选</summary>
+
+![同一 Word 原件重新提取到归档，预览显示当前规则的 10 分钟确认时限](docs/images/word-reextraction.png)
+
+截图使用含修订痕迹的虚构制度文件和模拟登录账号。
+
+</details>
+
 上传中可点 **暂停后续**，等当前文件处理完再暂停。**继续与重试** 只提交未处理或暂时失败的文件，沿用这一批文件原来的上传位置。遇到格式或大小错误，按文件提示修正后重新选择。在同一空间和同一位置重复上传同名同内容的文件会复用已有索引，模型忙时也可以取回这条收录记录。
 
 队列保留在当前页面，切换知识空间后可返回继续。刷新页面或重新选择一批文件会清除旧队列。会话过期后请重新登录并选择未收录的文件。
@@ -202,6 +214,8 @@ flowchart LR
 </details>
 
 ## 性能
+
+在同一份 Word 合成样本上，解压后的主 XML 为 6.31 MB。两版各做两轮，每轮预热后测量 8 次。解析线程单次累计分配从 v2.8.0 的约 12.69 MB 降至 v2.9.0 的约 41 KB，两版输出相同正文。
 
 同一文档中，标题、小节和正文完全相同的片段共用一次嵌入计算，每个位置仍有自己的索引记录。在本机预热模型后，用同一份 48 段重复样本对照，嵌入输入从 48 条降到 1 条，模型调用从 3 次降到 1 次。两版都写入了 48 段。这次样本的入库耗时由 5,732 毫秒降到 220 毫秒。
 
@@ -241,7 +255,7 @@ v1.6.0 将同一空间内并发到达、检索文本完全相同的冷缓存请�
 
 ```bash
 mvn -B -ntp verify
-node check/runtime.mjs target/ai-knowledge-bot-2.8.0.jar
+node check/runtime.mjs target/ai-knowledge-bot-2.9.0.jar
 node check/smoke.mjs http://localhost:8080
 node check/evaluate.mjs http://localhost:8080
 node check/benchmark.mjs http://localhost:8080 4 answer
@@ -294,6 +308,8 @@ v2.8.0 在真实 Chroma 上复用了 v2.7.0 的私有测试索引。模拟嵌入
 
 模拟生成互换 P1 与 P2 的确认时限，或给出多项时限却省略编号时，应用提供带引用的原文。正确的逐项时限仍正常展示，P1 的「每 30 分钟同步」与 P2 的「30 分钟内确认」可同时存在。标题中的故障编号也可以作为回答依据。
 
+v2.9.0 用同一份带删除修订的 Word 文件进行真实 Chroma 复测。旧版收录了撤销的 90 分钟及 45 分钟，新版保留当前的 10 分钟时限。模拟第一次嵌入失败后，浏览器可继续原来的归档重试。复测覆盖同一新版收录回执的复用、替换、回滚、账号隔离和 320 像素界面。
+
 服务在启动 SSE 异步处理前写入安全响应头。每轮 8 个并发请求、共 1,040 个请求的本地复测中，修复前有 7 个响应头无法解析，修复后全部收到合法的 HTTP 响应。 [Spring Security HeaderWriterFilter](https://docs.spring.io/spring-security/site/docs/current/api/org/springframework/security/web/header/HeaderWriterFilter.html)
 
 | 接口 | 用途 |
@@ -307,7 +323,7 @@ v2.8.0 在真实 Chroma 上复用了 v2.7.0 的私有测试索引。模拟嵌入
 | `POST /api/workspaces/{demo\|private}/documents/{id}/find` | 用 JSON 的 `phrase` 查找当前文档中匹配的小节或片段 |
 | `POST /api/workspaces/private/documents` | 上传文档，multipart 字段为 `file`。同一空间重传同名同内容文件时返回已收录记录 |
 | `GET /api/workspaces/private/documents/archived` | 列出当前账号的归档文档 |
-| `POST /api/workspaces/private/documents/archived` | 上传至归档，multipart 字段为 `file`。文件在归档中可预览，恢复或替换后可检索 |
+| `POST /api/workspaces/private/documents/archived` | 上传至归档，multipart 字段为 `file`。Word 可附带 `?reextract=true`，按当前提取规则收录原件供审阅 |
 | `GET /api/workspaces/private/documents/archived/{id}/content` | 读取已归档文档，可用 `part` 定位片段 |
 | `GET /api/workspaces/private/documents/archived/{id}/outline` | 读取当前账号归档文档的目录 |
 | `POST /api/workspaces/private/documents/archived/{id}/find` | 在当前账号的指定归档文档内查找 |

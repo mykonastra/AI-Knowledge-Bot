@@ -38,8 +38,7 @@ final class DocumentParser {
     }
 
     List<Passage> parse(String title, byte[] bytes) {
-        int dot = title.lastIndexOf('.');
-        String extension = dot > 0 ? title.substring(dot + 1).toLowerCase(Locale.ROOT) : "";
+        String extension = extension(title);
         List<Passage> passages = new ArrayList<>();
         switch (extension) {
             case "md", "txt" -> parseText(bytes, extension.equals("md"), passages);
@@ -51,6 +50,15 @@ final class DocumentParser {
             throw invalid("文件中没有可检索的文本。扫描版 PDF 请先进行文字识别。");
         }
         return List.copyOf(passages);
+    }
+
+    boolean isDocx(String title) {
+        return extension(title).equals("docx");
+    }
+
+    private String extension(String title) {
+        int dot = title.lastIndexOf('.');
+        return dot > 0 ? title.substring(dot + 1).toLowerCase(Locale.ROOT) : "";
     }
 
     private void parseText(byte[] bytes, boolean markdown, List<Passage> passages) {

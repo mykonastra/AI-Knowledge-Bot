@@ -92,6 +92,58 @@ class DocumentParserTest {
     }
 
     @Test
+    void wordImportsTheCurrentTableAndIgnoresTrackedDeletedRowsAndCells() throws Exception {
+        var passages = parser.parse("确认时限.docx", docx("""
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body>
+                    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>确认时限</w:t></w:r></w:p>
+                    <w:tbl>
+                      <w:tr>
+                        <w:trPr><w:del w:id="1" w:author="Review"/></w:trPr>
+                        <w:tc><w:p><w:r><w:t>已撤销的时限：90 分钟</w:t></w:r></w:p></w:tc>
+                      </w:tr>
+                      <w:tr>
+                        <w:trPr><w:ins w:id="2" w:author="Review"/></w:trPr>
+                        <w:tc><w:p><w:r><w:t>当前时限</w:t></w:r></w:p></w:tc>
+                        <w:tc>
+                          <w:tcPr><w:cellDel w:id="3" w:author="Review"/></w:tcPr>
+                          <w:p><w:r><w:t>已删除的说明：45 分钟</w:t></w:r></w:p>
+                        </w:tc>
+                        <w:tc><w:p><w:r><w:t>10 分钟</w:t></w:r></w:p></w:tc>
+                      </w:tr>
+                    </w:tbl>
+                  </w:body>
+                </w:document>
+                """));
+
+        assertThat(passages).containsExactly(new DocumentParser.Passage("当前时限 | 10 分钟", "确认时限", 0, 1));
+    }
+
+    @Test
+    void wordFiltersNestedTableRevisionsAndKeepsHistoricallyMarkedCellsThatAreStillPresent() throws Exception {
+        var passages = parser.parse("嵌套.docx", docx("""
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body>
+                    <w:tbl><w:tr><w:tc>
+                      <w:tcPr><w:tcPrChange w:id="4"><w:tcPr><w:cellDel w:id="5"/></w:tcPr></w:tcPrChange></w:tcPr>
+                      <w:p><w:r><w:t>现用说明</w:t></w:r></w:p>
+                      <w:tbl>
+                        <w:tr><w:trPr><w:del w:id="1"/></w:trPr><w:tc><w:p><w:r><w:t>旧行</w:t></w:r></w:p></w:tc></w:tr>
+                        <w:tr>
+                          <w:tc><w:tcPr><w:cellDel w:id="3"/></w:tcPr><w:p><w:r><w:t>旧单元格</w:t></w:r></w:p></w:tc>
+                          <w:tc><w:p><w:r><w:t>现用行</w:t></w:r></w:p></w:tc>
+                        </w:tr>
+                      </w:tbl>
+                      <w:p><w:r><w:t>表后说明</w:t></w:r></w:p>
+                    </w:tc></w:tr></w:tbl>
+                  </w:body>
+                </w:document>
+                """));
+
+        assertThat(passages).extracting(DocumentParser.Passage::text).containsExactly("现用说明 现用行 表后说明");
+    }
+
+    @Test
     void wordRejectsUnsupportedDeclarationsAndOversizedText() throws Exception {
         String markup = """
                 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -103,6 +155,17 @@ class DocumentParserTest {
         assertThatThrownBy(() -> parser.parse("报告.docx", oversized)).isInstanceOf(ApiProblem.class);
         assertThatThrownBy(() -> parser.parse("报告.docx", withDeclaration)).isInstanceOf(ApiProblem.class);
         assertThatThrownBy(() -> parser.parse("报告.docx", new byte[]{1, 2})).isInstanceOf(ApiProblem.class);
+    }
+
+    @Test
+    void wordEnforcesTheDecompressedXmlBudgetIndependentlyOfVisibleText() throws Exception {
+        String prefix = "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><!--";
+        String suffix = "--><w:p><w:r><w:t>Current.</w:t></w:r></w:p></w:body></w:document>";
+        String padding = " ".repeat(8 * 1024 * 1024 - prefix.length() - suffix.length());
+        assertThat(parser.parse("边界.docx", docx(prefix + padding + suffix)))
+                .extracting(DocumentParser.Passage::text).containsExactly("Current.");
+        byte[] overBudget = docx(prefix + padding + " " + suffix);
+        assertThatThrownBy(() -> parser.parse("边界.docx", overBudget)).isInstanceOf(ApiProblem.class);
     }
 
     @Test

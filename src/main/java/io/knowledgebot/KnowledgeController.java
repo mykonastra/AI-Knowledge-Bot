@@ -178,9 +178,13 @@ final class KnowledgeController {
     }
 
     @PostMapping(path = PRIVATE_DOCUMENT_PATH + "/archived", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
-    ChromaStore.IndexedDocument uploadArchived(@RequestParam("file") MultipartFile file, Authentication authentication) throws IOException {
+    ChromaStore.IndexedDocument uploadArchived(@RequestParam("file") MultipartFile file,
+                                               @RequestParam(defaultValue = "false") boolean reextract,
+                                               Authentication authentication) throws IOException {
         String workspace = access.workspace("private", authentication);
-        return library.addArchived(workspace, file.getOriginalFilename(), documentBytes(file));
+        String filename = file.getOriginalFilename();
+        byte[] bytes = documentBytes(file);
+        return reextract ? library.reextractArchived(workspace, filename, bytes) : library.addArchived(workspace, filename, bytes);
     }
 
     private byte[] documentBytes(MultipartFile file) throws IOException {

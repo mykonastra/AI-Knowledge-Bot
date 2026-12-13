@@ -191,6 +191,36 @@ class DocumentLibraryTest {
     }
 
     @Test
+    void ordinaryWordUploadReusesLegacyWhileReextractionOnlyReusesTheCurrentRevision() {
+        String workspace = "github-101";
+        String archive = "archive/" + workspace;
+        String title = "手册.DOCX";
+        byte[] bytes = new byte[]{1, 3, 5};
+        String identity = workspace + "\n" + title + "\n" + ChromaStore.sha256(bytes);
+        String legacy = ChromaStore.sha256(identity.getBytes(StandardCharsets.UTF_8));
+        String current = ChromaStore.sha256((identity + "\n" + DocxText.EXTRACTION_REVISION)
+                .getBytes(StandardCharsets.UTF_8));
+        var old = new ChromaStore.IndexedDocument(legacy, title, 2, bytes.length, "then");
+        var reextracted = new ChromaStore.IndexedDocument(current, title, 1, bytes.length, "now");
+        when(store.findDocuments(workspace, archive, List.of(current, legacy))).thenReturn(Map.of(
+                legacy, new ChromaStore.LocatedDocument(workspace, old),
+                current, new ChromaStore.LocatedDocument(archive, reextracted)));
+        when(store.findDocuments(workspace, archive, List.of(current))).thenReturn(
+                Map.of(current, new ChromaStore.LocatedDocument(archive, reextracted)),
+                Map.of(current, new ChromaStore.LocatedDocument(workspace, reextracted)));
+
+        assertThat(library.add(workspace, title, bytes)).isEqualTo(old);
+        assertThat(library.addArchived(workspace, title, bytes)).isEqualTo(reextracted);
+        assertThat(library.reextractArchived(workspace, title, bytes)).isEqualTo(reextracted);
+        assertThatThrownBy(() -> library.reextractArchived(workspace, title, bytes))
+                .isInstanceOfSatisfying(ApiProblem.class, error -> assertThat(error.status()).isEqualTo(HttpStatus.CONFLICT));
+        assertThatThrownBy(() -> library.reextractArchived(workspace, "手册.pdf", bytes))
+                .isInstanceOfSatisfying(ApiProblem.class, error -> assertThat(error.status()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY));
+        verifyNoInteractions(embeddings);
+        verify(store, never()).upsert(anyString(), any(), anyList(), anyList());
+    }
+
+    @Test
     void replacementMovesBothVersionsOnceAndAllowsRollbackWithTheReversePair() {
         String workspace = "github-101";
         String archive = "archive/" + workspace;
