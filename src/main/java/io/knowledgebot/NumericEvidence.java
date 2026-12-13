@@ -1,5 +1,6 @@
 package io.knowledgebot;
 
+import java.math.BigDecimal;
 import java.text.Normalizer;
 import java.util.List;
 import java.util.Set;
@@ -13,8 +14,9 @@ final class NumericEvidence {
     private static final String DECIMAL = "[0-9]+(?:\\.[0-9]+)?";
     private static final String TIME_UNIT = "(?:工作日|分钟|小时|秒钟?|天|周|月|年)";
     private static final String COUNT_UNIT = "(?:次|项|份|条|台|人|名|件|笔|页|步)";
+    private static final String DATA_UNIT = "比特(?:/秒)?";
     private static final String RATE = "[+-]?" + DECIMAL + "[%‰]";
-    private static final String THRESHOLD_VALUE = "(?:" + RATE + "|" + DECIMAL + "\\s*" + COUNT_UNIT + ")";
+    private static final String THRESHOLD_VALUE = "(?:" + RATE + "|" + DECIMAL + "\\s*(?:" + COUNT_UNIT + "|" + DATA_UNIT + "))";
     private static final String CONDITIONAL_EQUALITY = "(?:为|是)(?=\\s*" + THRESHOLD_VALUE + "\\s*(?:时|则|的?情况下))";
     private static final String HAN_DIGITS = "零一二三四五六七八九";
     private static final String HAN_NONZERO = "[一二两三四五六七八九]";
@@ -26,7 +28,12 @@ final class NumericEvidence {
             + HAN_NONZERO + "?十" + HAN_NONZERO + "?|" + HAN_NONZERO + "|[零〇])(?:点[" + HAN_DIGITS + "〇]+)?";
     private static final String HAN_NUMBER_CHARACTERS = HAN_DIGITS + "〇两十百千万亿点";
     private static final String RANGE_NUMBER = "(?:" + DECIMAL + "|" + HAN_NUMBER + ")";
-    private static final String RANGE_UNIT = "(?:(?:个\\h*)?" + TIME_UNIT + "|" + COUNT_UNIT + "|[%‰])";
+    private static final String RANGE_SEPARATOR = "[-–—~〜至到]";
+    private static final String RANGE_UNIT = "(?:(?:个\\h*)?" + TIME_UNIT + "|" + COUNT_UNIT + "|" + DATA_UNIT + "|[%‰])";
+    private static final String DATA_START = "(?<![A-Za-z0-9_.第" + HAN_NUMBER_CHARACTERS + "])(?<![0-9]:)";
+    private static final String DATA_SYMBOL = "(?:(?:[kKMGTPE]i?)?(?:B|bit|b)|字节|比特)";
+    private static final String DATA_RATE_SUFFIX = "\\h*(?:/\\h*(?:s|秒)|ps)";
+    private static final String DATA_END = "(?![A-Za-z0-9_币]|\\h*/)";
     private static final String SUSTAINED = "(?:连续|持续|维持|保持)\\s*("
             + DECIMAL + "\\s*(?:个\\s*)?" + TIME_UNIT + ")";
     private static final Pattern HAN_QUANTITY = Pattern.compile(
@@ -54,8 +61,13 @@ final class NumericEvidence {
     private static final Pattern NUMERIC_SEPARATOR = Pattern.compile("(?<=[0-9])\\h*([:.])\\h*(?=[0-9])");
     private static final Pattern RATE_SPACE = Pattern.compile("(?<=[0-9])\\h+([%‰])");
     private static final Pattern SPACES = Pattern.compile("\\s+");
+    private static final Pattern DATA_MEASURE = Pattern.compile(DATA_START + "(?:(每秒)\\h*)?(" + RANGE_NUMBER + ")\\h*("
+            + DATA_SYMBOL + ")(" + DATA_RATE_SUFFIX + ")?" + DATA_END);
+    private static final Pattern DATA_SHARED_RANGE = Pattern.compile(DATA_START + "(?:(每秒)\\h*)?(" + RANGE_NUMBER + ")\\h*"
+            + RANGE_SEPARATOR + "\\h*(" + RANGE_NUMBER + ")\\h*(" + DATA_SYMBOL + "(?:" + DATA_RATE_SUFFIX + ")?)" + DATA_END);
+    private static final Pattern DATA_QUANTITY = Pattern.compile("(" + DECIMAL + ")(" + DATA_UNIT + ")");
     private static final Pattern QUANTITY_RANGE = Pattern.compile("(?<![0-9.:+第" + HAN_NUMBER_CHARACTERS + "-])"
-            + "(" + RANGE_NUMBER + ")\\h*(" + RANGE_UNIT + ")?\\h*[-–—~〜至到]\\h*"
+            + "(" + RANGE_NUMBER + ")\\h*(" + RANGE_UNIT + ")?\\h*" + RANGE_SEPARATOR + "\\h*"
             + "(" + RANGE_NUMBER + ")\\h*(" + RANGE_UNIT + ")");
 
     private NumericEvidence() {}
@@ -65,6 +77,7 @@ final class NumericEvidence {
         var sources = excerpts.stream().map(NumericEvidence::normalize).toList();
         return unsupported(draft, sources, text -> NUMBER.matcher(text).results().map(MatchResult::group))
                 || unsupported(draft, sources, text -> QUANTITY_RANGE.matcher(text).results().map(MatchResult::group))
+                || unsupported(draft, sources, text -> DATA_QUANTITY.matcher(text).results().map(MatchResult::group))
                 || unsupported(draft, sources, NumericEvidence::timeQuantities)
                 || unsupported(draft, sources, NumericEvidence::countQuantities)
                 || unsupported(draft, sources, NumericEvidence::thresholds)
@@ -148,6 +161,8 @@ final class NumericEvidence {
         normalized = GROUPING_COMMA.matcher(normalized).replaceAll("");
         normalized = NUMERIC_SEPARATOR.matcher(normalized).replaceAll("$1");
         normalized = RATE_SPACE.matcher(normalized).replaceAll("$1");
+        normalized = DATA_SHARED_RANGE.matcher(normalized).replaceAll(NumericEvidence::expandDataRange);
+        normalized = DATA_MEASURE.matcher(normalized).replaceAll(NumericEvidence::normalizeDataMeasure);
         normalized = QUANTITY_RANGE.matcher(normalized).replaceAll(NumericEvidence::normalizeRange);
         return ScheduleEvidence.normalizeClockTimes(normalized);
     }
@@ -156,6 +171,33 @@ final class NumericEvidence {
         String endUnit = match.group(4);
         String startUnit = match.group(2) == null ? endUnit : match.group(2);
         return endpoint(match.group(1), startUnit) + "至" + endpoint(match.group(3), endUnit);
+    }
+
+    private static String expandDataRange(MatchResult match) {
+        String prefix = match.group(1) == null ? "" : match.group(1);
+        String unit = match.group(4);
+        return prefix + match.group(2) + unit + "至" + prefix + match.group(3) + unit;
+    }
+
+    private static String normalizeDataMeasure(MatchResult match) {
+        String symbol = match.group(3);
+        int exponent = switch (symbol.charAt(0)) {
+            case 'k', 'K' -> 1;
+            case 'M' -> 2;
+            case 'G' -> 3;
+            case 'T' -> 4;
+            case 'P' -> 5;
+            case 'E' -> 6;
+            default -> 0;
+        };
+        boolean binary = exponent != 0 && symbol.charAt(1) == 'i';
+        boolean bytes = symbol.endsWith("B") || symbol.equals("字节");
+        var factor = BigDecimal.valueOf(binary ? 1024 : 1000).pow(exponent);
+        String number = match.group(2);
+        var amount = new BigDecimal(Character.isDigit(number.charAt(0)) ? number : hanNumber(number));
+        var bits = amount.multiply(factor).multiply(BigDecimal.valueOf(bytes ? 8 : 1));
+        boolean perSecond = match.group(1) != null || match.group(4) != null;
+        return bits.stripTrailingZeros().toPlainString() + (perSecond ? "比特/秒" : "比特");
     }
 
     private static String endpoint(String value, String unit) {

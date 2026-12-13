@@ -87,6 +87,45 @@ class AnswersTest {
         verifyNoInteractions(chat);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void archiveDuringAnIndexReadReportsTheChangedSelection(boolean continuation) {
+        String workspace = "github-101";
+        String question = "执行巡检";
+        var scope = List.of("manual");
+        var revision = new AtomicReference<>("before");
+        when(store.indexVersion(workspace)).thenAnswer(invocation -> revision.get());
+        doAnswer(invocation -> {
+            if (revision.get().equals("after")) {
+                throw new ApiProblem(HttpStatus.CONFLICT, "文档范围变化", "documentScopeChanged");
+            }
+            return null;
+        }).when(store).requireDocuments(workspace, scope);
+        var hit = new ChromaStore.Match("manual", "手册", "巡检计划", 0, 5, "执行巡检并记录结果。", 0.25);
+        String cursor = null;
+        if (continuation) {
+            String pattern = TextSearch.exact(question).storagePattern();
+            when(store.findTextPage(workspace, scope, pattern, 0, 4))
+                    .thenReturn(new ChromaStore.TextPage(List.of(hit), true));
+            var first = events(question, scope, Mode.EXACT);
+            cursor = ((Map<?, ?>) first.getLast().data()).get("nextCursor").toString();
+            when(store.findTextPage(workspace, scope, pattern, 4, 4)).thenAnswer(invocation -> {
+                revision.set("after");
+                return new ChromaStore.TextPage(List.of(hit), false);
+            });
+        } else {
+            when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
+            when(store.query(eq(workspace), eq(scope), any(float[].class), eq(4))).thenAnswer(invocation -> {
+                revision.set("after");
+                return List.of(hit);
+            });
+        }
+        var mode = continuation ? Mode.EXACT : Mode.SEARCH;
+        var result = events(new Answers.Request(question, scope, mode, cursor, List.of(), false));
+        assertThat(result).extracting(ServerSentEvent::event).containsExactly("status", "failure");
+        assertThat(result.getLast().data().toString()).contains("status=409", "code=documentScopeChanged");
+    }
+
     @Test
     void aColdSearchWithNoAccessibleDocumentsSkipsBothModels() {
         var events = events("几点交班？", List.of(), Mode.SEARCH);
@@ -126,7 +165,6 @@ class AnswersTest {
         var preflights = new CountDownLatch(8);
         var modelStarted = new CountDownLatch(1);
         var modelReady = new CountDownLatch(1);
-        var vectorLookups = new CountDownLatch(8);
         var passage = new ChromaStore.Match("manual", "手册", "P1", 0, 1, "P1 在 10 分钟内确认。", 0.25);
         doAnswer(invocation -> {
             preflights.countDown();
@@ -139,13 +177,7 @@ class AnswersTest {
             }
             return new float[]{1f};
         });
-        when(store.query(eq("github-101"), eq(scope), any(float[].class), eq(4))).thenAnswer(invocation -> {
-            vectorLookups.countDown();
-            if (!vectorLookups.await(4, TimeUnit.SECONDS)) {
-                throw new IllegalStateException("Shared embedding subscribers did not search concurrently");
-            }
-            return List.of(passage);
-        });
+        when(store.query(eq("github-101"), eq(scope), any(float[].class), eq(4))).thenReturn(List.of(passage));
         when(store.indexVersion("github-101")).thenReturn("current");
         when(store.findTextPage("github-101", scope, TextSearch.exact("p1").storagePattern(), 0, 4))
                 .thenReturn(new ChromaStore.TextPage(List.of(passage), false));
@@ -272,6 +304,23 @@ class AnswersTest {
         assertThat(result).extracting(ServerSentEvent::event).containsExactly("status", "failure");
         assertThat(result.getLast().data().toString()).contains("status=429");
         verifyNoInteractions(embeddings, chat);
+    }
+
+    @Test
+    void rawSearchFindsTheOriginalPhraseWhenVectorScoresAreTooLow() {
+        var documents = List.of("manual");
+        String phrase = "执行健康检查";
+        when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
+        when(store.query(eq("github-101"), eq(documents), any(float[].class), eq(4))).thenReturn(List.of(
+                new ChromaStore.Match("manual", "规程.md", "流程", 0, 1, "先执行健康检查，再关闭告警。", 0.9)));
+        when(store.findText("github-101", documents, TextSearch.exact(phrase).storagePattern(), 4)).thenReturn(List.of(
+                new ChromaStore.Match("manual", "规程.md", "流程", 0, 1, "先执行健康检查，再关闭告警。", Double.NaN)));
+
+        var result = events(phrase, documents, Mode.SEARCH);
+        assertThat(result).extracting(ServerSentEvent::event).containsExactly("status", "sources", "done");
+        assertThat(result.get(1).data().toString()).contains("Range[start=1, end=7]");
+        assertThat(result.getLast().data().toString()).contains("outcome=matched", "fallback=semanticMissLiteral");
+        verifyNoInteractions(chat);
     }
 
     @Test
@@ -669,6 +718,27 @@ class AnswersTest {
 
         assertThat(events("复盘什么时候完成？", List.of("doc"), Mode.ANSWER).getLast().data().toString())
                 .contains("outcome=answered", "cited=[1]");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"最多 6 GB", "最多 6 Mb", "最多 6 MB/s", "至少 6 MB", "最多 6 MiB"})
+    void changesToCapacityOrItsLimitFallBackToTheCitedPassage(String claim) {
+        retrievedMatch(0.25, "单份附件最多 6 MB，需填写归档编号。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"单份附件" + claim + "。\",\"citations\":[1]}")));
+
+        var result = events("单份附件容量限制是什么？", List.of("doc"), Mode.ANSWER);
+        assertThat(result.getLast().data().toString()).contains("outcome=excerpt", "fallback=quantityMismatch");
+        assertThat(result.get(result.size() - 2).data().toString()).contains("最多 6 MB");
+    }
+
+    @Test
+    void equivalentDataLimitsAndSharedUnitRangesMatchTheCitedValues() {
+        assertThat(NumericEvidence.conflicts("单份附件不超过 6,144 KiB。", List.of("单份附件最多 6 MiB。"))).isFalse();
+        assertThat(NumericEvidence.conflicts("下载速率不超过 80 Mbps。", List.of("下载速率最多每秒 10 MB。"))).isFalse();
+        var ranges = List.of("测试档位为 1 至 5 MB，另有 2 MB 日志。");
+        assertThat(NumericEvidence.conflicts("档位为 1000 kB 至 5 MB。", ranges)).isFalse();
+        assertThat(NumericEvidence.conflicts("档位为 2 至 5 MB。", ranges)).isTrue();
     }
 
     @ParameterizedTest

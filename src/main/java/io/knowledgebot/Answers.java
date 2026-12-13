@@ -66,6 +66,7 @@ final class Answers {
     private final InferenceGate inference;
     private final ObjectMapper json;
     private final KnowledgeSettings settings;
+    private final SharedRead<RankingKey, Retrieval> rankings = new SharedRead<>();
 
     enum Mode { ANSWER, SEARCH, EXACT }
 
@@ -84,6 +85,7 @@ final class Answers {
         }
     }
     private record PromptSource(int number, String title, String section, String text) {}
+    private record RankingKey(String workspace, String version, List<String> documents, QuestionContext context, Mode mode) {}
     private record PromptInput(String question,
                                @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> previousQuestions,
                                List<PromptSource> sources) {}
@@ -128,17 +130,20 @@ final class Answers {
 
     private Mono<Retrieval> lookupStableIndex(String workspace, List<String> documentIds, String validatedVersion,
                                                Supplier<Retrieval> operation) {
-        return lookup(() -> {
-            String version = store.indexVersion(workspace);
-            if (!version.equals(validatedVersion)) {
-                store.requireDocuments(workspace, documentIds);
-            }
-            var found = operation.get();
-            if (!version.equals(store.indexVersion(workspace))) {
-                throw new ApiProblem(HttpStatus.CONFLICT, "文档在检索期间发生变化，请重试。");
-            }
-            return found;
-        });
+        return lookup(() -> readStableIndex(workspace, documentIds, validatedVersion, store.indexVersion(workspace), operation));
+    }
+
+    private Retrieval readStableIndex(String workspace, List<String> documentIds, String validatedVersion, String version,
+                                       Supplier<Retrieval> operation) {
+        if (!version.equals(validatedVersion)) {
+            store.requireDocuments(workspace, documentIds);
+        }
+        var found = operation.get();
+        if (!version.equals(store.indexVersion(workspace))) {
+            store.requireDocuments(workspace, documentIds);
+            throw new ApiProblem(HttpStatus.CONFLICT, "文档在检索期间发生变化，请重试。");
+        }
+        return found;
     }
 
     private Retrieval findOriginal(String workspace, String phrase, List<String> documentIds, String cursor) {
@@ -157,6 +162,7 @@ final class Answers {
                 return new Retrieval(exactSources(page.matches(), criterion), Set.of(), previousCursor, nextCursor, null);
             }
             if (cursor != null) {
+                store.requireDocuments(workspace, documentIds);
                 break;
             }
         }
@@ -219,8 +225,7 @@ final class Answers {
                         () -> inference.lookup(() -> store.hasDocuments(workspace, List.of())))
                 : embeddings.embed(workspace, question);
         return queryVector
-                .flatMap(vector -> lookupStableIndex(workspace, documentIds, validatedVersion,
-                        () -> vectorMatches(workspace, question, documentIds, requestedCodes, vector)))
+                .flatMap(vector -> rankOnCurrentIndex(workspace, context, documentIds, mode, validatedVersion, vector))
                 .switchIfEmpty(Mono.just(new Retrieval(List.of(), requestedCodes)))
                 .onErrorResume(QueryEmbeddings.Unavailable.class, error -> {
                     ApiProblem busy = error.getCause() instanceof ApiProblem problem
@@ -239,6 +244,27 @@ final class Answers {
                         return new Retrieval(sources, Set.of(), null, null, fallback);
                     });
                 });
+    }
+
+    private Mono<Retrieval> rankOnCurrentIndex(String workspace, QuestionContext context, List<String> documentIds,
+                                              Mode mode, String validatedVersion, float[] vector) {
+        return Mono.defer(() -> {
+            String version = store.indexVersion(workspace);
+            var key = new RankingKey(workspace, version, documentIds, context, mode);
+            return rankings.share(key, Mono.fromSupplier(() -> inference.lookup(() ->
+                    readStableIndex(workspace, documentIds, validatedVersion, version,
+                            () -> rankedOrLiteral(workspace, context, documentIds, mode, vector)))));
+        }).subscribeOn(Schedulers.boundedElastic());
+    }
+
+    private Retrieval rankedOrLiteral(String workspace, QuestionContext context, List<String> documentIds,
+                                      Mode mode, float[] vector) {
+        var ranked = vectorMatches(workspace, context.retrievalText(), documentIds, context.requiredCodes(), vector);
+        if (mode != Mode.SEARCH || !ranked.sources().isEmpty() || !ranked.missingCodes().isEmpty()) {
+            return ranked;
+        }
+        var originals = literalSources(workspace, documentIds, context.question());
+        return originals.isEmpty() ? ranked : new Retrieval(originals, Set.of(), null, null, "semanticMissLiteral");
     }
 
     private List<Source> literalSources(String workspace, List<String> documentIds, String phrase) {

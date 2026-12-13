@@ -51,7 +51,7 @@
 
 问答或检索未完成时，工作台可在空白输入框恢复本轮问题和追问前文。核对范围后可直接再次提交，已写入的下一条草稿会保留。
 
-当生成结果改变了引用中的时限、周期或数量条件时，工作台会显示带引用的原文，并标明核对结果。
+当生成结果改变了引用中的时限、周期或数量条件时，工作台会显示带引用的原文，并标明核对结果。容量和传输速率也参与核对，支持十进制与二进制前缀、比特与字节的精确换算。 [NIST 二进制前缀](https://pml.nist.gov/cuu/Units/binary.html)
 
 <details>
 <summary>查看中文时限核对</summary>
@@ -64,7 +64,16 @@
 
 嵌入模型繁忙或接口异常时，带有完整编号的问题可以从已有正文、标题或文件名核对依据。问答返回带引用的原文摘录，「仅搜原文」显示按编号检索的结果。本轮已检索到可用片段时，生成模型繁忙或接口中断也会显示原文摘录。工作台保留跳回原文和导出入口。
 
-嵌入模型繁忙或暂不可用时，**仅搜原文**还会在所选范围内尝试按输入的完整词句查找。命中后可高亮、定位和导出原文，结果与导出都会注明本轮按原词查找。若原词也未命中，页面保留原来的故障提示，便于调整词句或重试。
+语义检索未命中、嵌入模型繁忙或暂不可用时，**仅搜原文**会在所选范围内尝试按输入的完整词句查找。命中后可高亮、定位和导出原文，结果与导出都会注明本轮按原词查找。两种查找均未命中时，页面会说明未找到原文或保留模型故障提示。
+
+<details>
+<summary>查看容量核对和语义未命中后的原词查找</summary>
+
+![工作台展示带有 6 MiB 上限的原文摘录，并在检索结果和阅读器中高亮原词](docs/images/data-limit-and-literal-search.png)
+
+截图使用合成手册、真实 Chroma、模拟模型和模拟登录账号。
+
+</details>
 
 使用 **精确查找** 或 **文内查找** 时，可用普通空格输入原文中因排版出现的换行、制表符或连续空格。高亮沿用原文格式，标点按字面匹配。
 
@@ -252,7 +261,7 @@ flowchart LR
 
 1. 在 [GitHub 的 Developer settings](https://github.com/settings/developers) 新建 OAuth App。本机的主页为 `http://localhost:8080`，回调为 `http://localhost:8080/login/oauth2/code/github`。
 2. 从 `.env.example` 创建 `.env`，设置 `KB_OAUTH_ENABLED=true`、`GITHUB_OAUTH_CLIENT_ID` 和 `GITHUB_OAUTH_CLIENT_SECRET`，并在 `KB_ALLOWED_GITHUB_IDS` 填入逗号分隔的 GitHub 数字 ID。可在浏览器访问 `https://api.github.com/users/USERNAME`，将 `USERNAME` 替换为实际用户名后查看 `id`。
-3. 执行 `docker compose up -d`，用获准账号登录并进入 **私有空间**。支持批量选择 UTF-8 `.md`、`.txt`、Word `.docx` 和含文本层的 `.pdf`。一次最多选 30 份，每份最多 6 MB、72,000 个可提取字符，每空间最多收录 30 份，含已归档文档。扫描 PDF 需先做文字识别。
+3. 执行 `docker compose up -d`，用获准账号登录并进入 **私有空间**。支持批量选择 UTF-8 `.md`、`.txt`、Word `.docx` 和含文本层的 `.pdf`。一次最多选 30 份，每份最多 6 MiB（6,291,456 字节）、72,000 个可提取字符，每空间最多收录 30 份，含已归档文档。扫描 PDF 需先做文字识别。
 
 Word 导入会识别本地化和自定义段落样式的大纲级别，也会沿样式继承链查找大纲级别。对段落单独设置的大纲级别优先。 [Word 段落样式](https://learn.microsoft.com/en-us/office/open-xml/word/how-to-create-and-add-a-paragraph-style-to-a-word-processing-document) · [样式继承](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.basedon?view=openxml-3.0.1) · [大纲级别](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.outlinelevel?view=openxml-3.0.1)
 
@@ -299,6 +308,8 @@ Word 导入会识别本地化和自定义段落样式的大纲级别，也会沿
 </details>
 
 ## 性能
+
+同一索引版本内，空间、文档范围、问题和模式相同的并发请求可共用正在进行的语义排序。使用真实 Chroma、模拟 Ollama 和同一演示索引，每轮并发提交 8 个相同的冷查询，共跑 3 轮。测试代理为向量查询加入 325 毫秒等待，使请求保持重叠。向量查询由 v2.18.0 的每轮 8 次降至 v2.19.0 的 1 次，返回的引用与 SSE 结束事件一致。
 
 在同一份包含 160 个片段的测试文档上，连续查找 6 个不同词句，两版返回的匹配位置一致。v2.17.0 读取全文 6 次，v2.18.0 读取全文 1 次，其余请求用 Chroma 中的当前收录记录验证访问权限和版本。6 次查找的 Chroma 响应体合计由 1,357,386 字节降至 228,321 字节，减少约 **83.2%**。
 
@@ -350,7 +361,7 @@ v1.6.0 将同一空间内并发到达、检索文本完全相同的冷缓存请�
 
 ```bash
 mvn -B -ntp verify
-node check/runtime.mjs target/ai-knowledge-bot-2.18.0.jar
+node check/runtime.mjs target/ai-knowledge-bot-2.19.0.jar
 node check/storage.mjs
 node check/smoke.mjs http://localhost:8080
 node check/evaluate.mjs http://localhost:8080
@@ -430,6 +441,8 @@ v2.17.0 在 1440 像素和 320 像素宽的浏览器中延迟片段读取，连�
 
 v2.18.0 在真实 Chroma 上验证了跨换行匹配和原文高亮，以及文内查找时的归档读取、账号隔离、删除和重新导入。模拟生成正确引用了小节标题中的 10 分钟时限，把时限改为 30 分钟时则返回带引用的原文。1440 和 320 像素浏览器验证了列表刷新后的阅读位置、高亮和归档状态，当前文档被删除时关闭阅读器。
 
+v2.19.0 用真实 Chroma 和模拟 Ollama 检查了容量与速率。生成把 6 MiB 改为 6 GB 时，应用展示带引用的原文；6,144 KiB 可通过核对。检索分数不足时能定位并导出原词命中。所选文档在向量查询期间被另一会话归档时，接口以 `documentScopeChanged` 结束。另用实际上传接口验证了 6,291,456 字节的大小边界。
+
 | 接口 | 用途 |
 | --- | --- |
 | `GET /readyz` | 应用已接收请求且 Chroma 可达时返回 200。Docker 和网关用它判断索引服务是否就绪 |
@@ -480,7 +493,7 @@ SSE 事件包括 `status`、`sources`、`token`、`replace`、`done` 与 `failur
 
 `done.fallback` 为 `quantityMismatch` 或 `citationMismatch` 时，分别表示生成内容的数值条件或文档编号与引用冲突。此时 `done.outcome` 为 `excerpt`，`replace` 事件提供原文摘录。
 
-`search` 模式按原词命中时，`done.outcome` 为 `matched`。`done.fallback` 为 `embeddingBusyLiteral` 或 `embeddingUnavailableLiteral`，分别代表嵌入繁忙或不可用。`sources[].match` 给出原词在原文中的 UTF-16 偏移，`done.cited` 为空数组。
+`search` 模式按原词命中时，`done.outcome` 为 `matched`。`done.fallback` 可为 `semanticMissLiteral`、`embeddingBusyLiteral` 或 `embeddingUnavailableLiteral`，分别代表语义检索未命中、嵌入繁忙或不可用。`sources[].match` 给出原词在原文中的 UTF-16 偏移，`done.cited` 为空数组。
 
 `done.fallback` 为 `embeddingBusy` 或 `embeddingUnavailable` 时，表示语义检索降级为按完整编号查正文。根据命中和模式，`done.outcome` 可为 `excerpt`、`matched` 或 `insufficient`。
 

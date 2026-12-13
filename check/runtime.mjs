@@ -48,6 +48,7 @@ const ollama = createServer(async (request, response) => {
         if (request.url === '/api/embed' && payload.model === embedModel) {
             const texts = Array.isArray(payload.input) ? payload.input : [payload.input];
             const embeddings = texts.map(text => {
+                if (text.startsWith('Instruct:') && text.includes('单独执行已审核的数据恢复方案')) return [-1, -1, -1];
                 if (/应用回滚条件|怎样才触发回滚/.test(text)) return [1, 0, 0];
                 if (/常规发布窗口|什么时候可以常规发布/.test(text)) return [1, 1, 1];
                 if (/交接时间与内容|值班交接是几点/.test(text)) return [1, 0, 1];
@@ -222,6 +223,13 @@ try {
     generated = '每个工作日北京时间 17:30 进行交接。';
     assert.equal((await ask(handoffQuestion)).at(-1).data.outcome, 'answered');
     assert.equal(chats, 12);
+
+    const originalPhrase = '单独执行已审核的数据恢复方案';
+    const semanticMiss = await ask({ question: originalPhrase, mode: 'search' });
+    assert.equal(semanticMiss.at(-1).data.fallback, 'semanticMissLiteral');
+    const [originalMatch] = semanticMiss.find(event => event.name === 'sources').data;
+    assert.equal(originalMatch.documentId, rollback.id);
+    assert.equal(originalMatch.excerpt.slice(originalMatch.match.start, originalMatch.match.end), originalPhrase);
 
     online = false;
     const literal = await ask({ question: '执行健康检查', mode: 'search' });

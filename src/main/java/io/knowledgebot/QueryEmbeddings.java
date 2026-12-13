@@ -21,7 +21,7 @@ final class QueryEmbeddings {
     private static final long TTL_NANOS = Duration.ofMinutes(5).toNanos();
     private final LinkedHashMap<Key, Entry> cache = new LinkedHashMap<>(16, 0.75f, true);
     private final Map<Key, CompletableFuture<float[]>> inFlight = new HashMap<>();
-    private final Map<String, Mono<Boolean>> documentChecks = new HashMap<>();
+    private final SharedRead<String, Boolean> documentChecks = new SharedRead<>();
     private final EmbeddingModel model;
     private final InferenceGate inference;
 
@@ -37,7 +37,8 @@ final class QueryEmbeddings {
     }
 
     Mono<float[]> embedIfNeeded(String workspace, String question, BooleanSupplier hasDocuments) {
-        return embed(workspace, question, Mono.defer(() -> sharedDocumentCheck(workspace, hasDocuments)));
+        return embed(workspace, question, documentChecks.share(workspace,
+                Mono.fromSupplier(hasDocuments::getAsBoolean).subscribeOn(Schedulers.boundedElastic())));
     }
 
     Mono<float[]> embed(String workspace, String question) {
@@ -55,20 +56,6 @@ final class QueryEmbeddings {
             return hasDocuments.filter(Boolean::booleanValue)
                     .flatMap(ignored -> Mono.fromFuture(sharedVector(key, question), true));
         });
-    }
-
-    private Mono<Boolean> sharedDocumentCheck(String workspace, BooleanSupplier read) {
-        synchronized (documentChecks) {
-            // Share active reads only. The next request must observe any intervening library change.
-            return documentChecks.computeIfAbsent(workspace, key -> Mono.fromSupplier(read::getAsBoolean)
-                    .subscribeOn(Schedulers.boundedElastic())
-                    .doOnTerminate(() -> {
-                        synchronized (documentChecks) {
-                            documentChecks.remove(key);
-                        }
-                    })
-                    .cache());
-        }
     }
 
     private CompletableFuture<float[]> sharedVector(Key key, String question) {

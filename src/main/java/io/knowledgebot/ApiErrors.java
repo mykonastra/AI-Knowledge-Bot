@@ -36,7 +36,7 @@ class ApiErrors {
 
     @ExceptionHandler(MaxUploadSizeExceededException.class)
     ResponseEntity<Map<String, String>> tooLarge() {
-        return response(HttpStatus.PAYLOAD_TOO_LARGE, "单份文档最多 6 MB。");
+        return response(HttpStatus.PAYLOAD_TOO_LARGE, "单份文档最多 6 MiB。");
     }
 
     @ExceptionHandler(AsyncRequestNotUsableException.class)

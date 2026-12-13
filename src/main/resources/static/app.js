@@ -34,7 +34,8 @@ const indexingDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', time
 const pendingPassageKey = 'kb.pending-passage';
 const literalFallbackLabels = new Map([
     ['embeddingBusyLiteral', '语义检索繁忙 · 已按原词查找'],
-    ['embeddingUnavailableLiteral', '语义检索暂不可用 · 已按原词查找']
+    ['embeddingUnavailableLiteral', '语义检索暂不可用 · 已按原词查找'],
+    ['semanticMissLiteral', '语义检索未命中 · 已按原词查找']
 ]);
 let healthTimer;
 let healthPending = false;
@@ -234,7 +235,7 @@ function renderLibrary(redrawDocuments = true) {
     hint.textContent = state.loading ? '正在读取文档列表。'
         : !visibleScope() ? '登录后可访问私有文档。'
         : state.scope === 'demo' ? '示例资料为虚构的团队手册。'
-        : '可批量上传 Markdown、TXT、Word DOCX 和 PDF，单份最多 6 MB。';
+        : '可批量上传 Markdown、TXT、Word DOCX 和 PDF，单份最多 6 MiB。';
     ui.libraryQuota.hidden = state.scope !== 'private' || state.libraryLimit === null;
     ui.libraryQuota.textContent = ui.libraryQuota.hidden ? ''
         : `已收录 ${state.documents.length + state.archivedDocuments.length} / ${state.libraryLimit} 份（含归档）`;
@@ -1417,7 +1418,7 @@ async function runUploadBatch(batch) {
                 libraryMessage(`正在处理第 ${index + 1} / ${queue.length} 份文档…`);
                 try {
                     if (item.file.size > 6 * 1024 * 1024) {
-                        throw Object.assign(new Error('单份文档最多 6 MB。'), { status: 413 });
+                        throw Object.assign(new Error('单份文档最多 6 MiB。'), { status: 413 });
                     }
                     const form = new FormData();
                     form.append('file', item.file);
