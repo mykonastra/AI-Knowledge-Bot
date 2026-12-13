@@ -19,7 +19,20 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - run: mvn -B -ntp verify
+      - name: Verify Maven build
+        shell: bash
+        run: |
+          log=$(mktemp)
+          trap 'rm -f -- "$log"' EXIT
+          for attempt in 1 2 3; do
+            if mvn -B -ntp -U verify 2>&1 | tee "$log"; then
+              exit 0
+            fi
+            if [[ $attempt == 3 ]] || ! grep -Eq 'Could not transfer artifact .*status code: (429|502|503|504)' "$log"; then
+              exit 1
+            fi
+            sleep "$((15 * attempt))"
+          done
       - run: |
           node --check src/main/resources/static/app.js
           node --check check/smoke.mjs
