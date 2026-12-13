@@ -10,13 +10,14 @@
     </parent>
     <groupId>io.knowledgebot</groupId>
     <artifactId>ai-knowledge-bot</artifactId>
-    <version>2.11.0</version>
+    <version>2.12.0</version>
     <name>AI-Knowledge-Bot</name>
     <description>Self-hosted RAG workbench for private documents</description>
     <properties>
         <java.version>21</java.version>
         <spring-ai.version>2.1.0</spring-ai.version>
         <pdfbox.version>3.0.8</pdfbox.version>
+        <commonmark.version>0.33.0</commonmark.version>
     </properties>
     <dependencyManagement>
         <dependencies>
@@ -49,6 +50,11 @@
         <dependency>
             <groupId>org.springframework.ai</groupId>
             <artifactId>spring-ai-starter-model-ollama</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.commonmark</groupId>
+            <artifactId>commonmark</artifactId>
+            <version>${commonmark.version}</version>
         </dependency>
         <dependency>
             <groupId>org.apache.pdfbox</groupId>

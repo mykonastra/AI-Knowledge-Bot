@@ -47,6 +47,7 @@ const ollama = createServer(async (request, response) => {
             const texts = Array.isArray(payload.input) ? payload.input : [payload.input];
             const embeddings = texts.map(text => {
                 if (/应用回滚条件|怎样才触发回滚/.test(text)) return [1, 0, 0];
+                if (/常规发布窗口|什么时候可以常规发布/.test(text)) return [1, 1, 1];
                 return /复盘/.test(text) ? [0, 0, 1] : [0, 1, 0];
             });
             json(response, 200, { model: embedModel, embeddings });
@@ -189,6 +190,19 @@ try {
     assert.equal(chats, 7);
     console.log('Chinese deadlines and percentage phrases are checked against equivalent Arabic values and the cited source.');
 
+    const release = documents.find(document => document.title === '版本发布规范.md');
+    assert.ok(release);
+    const publication = { documentId: release.id, question: '什么时候可以常规发布？' };
+    generated = '每周二、周五 14:00 到 16:00 可以常规发布。';
+    const wrongWindow = await ask(publication);
+    assert.equal(wrongWindow.at(-1).data.fallback, 'quantityMismatch');
+    assert.match(wrongWindow.find(event => event.name === 'replace').data.text, /每周二、周四 14:00–16:00/);
+    generated = '每星期二和星期四的 14:00 至 16:00 可以常规发布。';
+    const rightWindow = await ask(publication);
+    assert.equal(rightWindow.at(-1).data.outcome, 'answered');
+    assert.equal(chats, 9);
+    console.log('The cited clock window rejects a nearby freeze day and accepts equivalent weekday notation.');
+
     online = false;
     const exact = await ask({ question: '2%', mode: 'exact' });
     assert.equal(exact.at(-1).data.outcome, 'matched');
@@ -204,7 +218,7 @@ try {
     });
     assert.equal(within.status, 200);
     assert.deepEqual(await within.json(), [{ part: 2, page: 0, section: '回滚后的验证', sectionMatch: { start: 0, end: 6 } }]);
-    assert.equal(chats, 7);
+    assert.equal(chats, 9);
     console.log('Exact search, heading lookup, outline and passage reads work after losing the model again.');
 } catch (error) {
     if (logs.length) console.error(logs.join('\n'));

@@ -14,6 +14,8 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.boot.DefaultApplicationArguments;
 import org.springframework.http.HttpStatus;
@@ -78,8 +80,9 @@ class DocumentLibraryTest {
         byte[] bytes = "此内容已收录。".getBytes(StandardCharsets.UTF_8);
         String identity = workspace + "\n" + title + "\n" + ChromaStore.sha256(bytes);
         String documentId = ChromaStore.sha256(identity.getBytes(StandardCharsets.UTF_8));
+        String current = ChromaStore.sha256((identity + "\n" + DocumentParser.MARKDOWN_REVISION).getBytes(StandardCharsets.UTF_8));
         var previous = new ChromaStore.IndexedDocument(documentId, title, 1, bytes.length, "now");
-        when(store.findDocuments(workspace, "archive/github-101", List.of(documentId)))
+        when(store.findDocuments(workspace, "archive/github-101", List.of(current, documentId)))
                 .thenReturn(Map.of(documentId, new ChromaStore.LocatedDocument(workspace, previous)));
 
         assertThat(gate.run(() -> library.add(workspace, title, bytes))).isEqualTo(previous);
@@ -178,7 +181,9 @@ class DocumentLibraryTest {
         when(embeddings.embed(anyList())).thenReturn(List.of(new float[]{1f}));
 
         var document = library.addArchived(workspace, title, bytes);
-        when(store.findDocuments(workspace, archive, List.of(document.id())))
+        String identity = workspace + "\n" + title + "\n" + ChromaStore.sha256(bytes);
+        String legacy = ChromaStore.sha256(identity.getBytes(StandardCharsets.UTF_8));
+        when(store.findDocuments(workspace, archive, List.of(document.id(), legacy)))
                 .thenReturn(Map.of(document.id(), new ChromaStore.LocatedDocument(archive, document)));
 
         assertThat(library.addArchived(workspace, title, bytes)).isEqualTo(document);
@@ -190,15 +195,15 @@ class DocumentLibraryTest {
         verify(store, never()).upsert(eq(workspace), any(), anyList(), anyList());
     }
 
-    @Test
-    void ordinaryWordUploadReusesLegacyWhileReextractionOnlyReusesTheCurrentRevision() {
+    @ParameterizedTest
+    @ValueSource(strings = {"手册.DOCX", "手册.md"})
+    void ordinaryUploadReusesLegacyWhileReextractionOnlyReusesTheCurrentRevision(String title) {
         String workspace = "github-101";
         String archive = "archive/" + workspace;
-        String title = "手册.DOCX";
         byte[] bytes = new byte[]{1, 3, 5};
         String identity = workspace + "\n" + title + "\n" + ChromaStore.sha256(bytes);
         String legacy = ChromaStore.sha256(identity.getBytes(StandardCharsets.UTF_8));
-        String current = ChromaStore.sha256((identity + "\n" + DocxText.EXTRACTION_REVISION)
+        String current = ChromaStore.sha256((identity + "\n" + new DocumentParser().extractionRevision(title))
                 .getBytes(StandardCharsets.UTF_8));
         var old = new ChromaStore.IndexedDocument(legacy, title, 2, bytes.length, "then");
         var reextracted = new ChromaStore.IndexedDocument(current, title, 1, bytes.length, "now");

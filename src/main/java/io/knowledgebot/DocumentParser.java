@@ -1,30 +1,57 @@
 package io.knowledgebot;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.Writer;
 import java.nio.ByteBuffer;
-import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CharsetDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Pattern;
 import javax.xml.stream.XMLStreamException;
 
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.text.PDFTextStripper;
+import org.commonmark.node.Heading;
+import org.commonmark.node.Node;
+import org.commonmark.parser.IncludeSourceSpans;
+import org.commonmark.parser.Parser;
+import org.commonmark.renderer.NodeRenderer;
+import org.commonmark.renderer.text.LineBreakRendering;
+import org.commonmark.renderer.text.TextContentRenderer;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 
 @Component
 final class DocumentParser {
     private static final int MAX_TEXT_LENGTH = 72_000;
+    private static final int TEXT_READ_BUFFER = 4096;
     static final int MAX_CHUNKS = 180;
+    static final String MARKDOWN_REVISION = "markdown-v2";
     private static final int CHUNK_SIZE = 550;
     private static final int OVERLAP = 70;
-    private static final Pattern HEADING = Pattern.compile("^ {0,3}#{1,6}\\s+(\\S.*)$");
-    private static final Pattern FENCE = Pattern.compile("^ {0,3}([\\x60]{3,}|~{3,})(.*)$");
+    private static final Pattern NON_TEXT_CONTROLS = Pattern.compile("[\\p{Cntrl}\\p{Cf}&&[^\n\t]]");
+    private static final Parser MARKDOWN = Parser.builder().includeSourceSpans(IncludeSourceSpans.BLOCKS).build();
+    private static final TextContentRenderer HEADING_TEXT = TextContentRenderer.builder()
+            .lineBreakRendering(LineBreakRendering.STRIP)
+            .nodeRendererFactory(context -> new NodeRenderer() {
+                @Override
+                public Set<Class<? extends Node>> getNodeTypes() {
+                    return Set.of(Heading.class);
+                }
+
+                @Override
+                public void render(Node heading) {
+                    for (var inline = heading.getFirstChild(); inline != null; inline = inline.getNext()) {
+                        context.render(inline);
+                    }
+                }
+            }).build();
 
     record Passage(String text, String section, int page, int part) {}
 
@@ -52,8 +79,12 @@ final class DocumentParser {
         return List.copyOf(passages);
     }
 
-    boolean isDocx(String title) {
-        return extension(title).equals("docx");
+    String extractionRevision(String title) {
+        return switch (extension(title)) {
+            case "md" -> MARKDOWN_REVISION;
+            case "docx" -> DocxText.EXTRACTION_REVISION;
+            default -> null;
+        };
     }
 
     private String extension(String title) {
@@ -62,44 +93,79 @@ final class DocumentParser {
     }
 
     private void parseText(byte[] bytes, boolean markdown, List<Passage> passages) {
-        String text;
+        String text = readText(bytes);
+        if (markdown) {
+            parseMarkdown(text, passages);
+        } else {
+            addPassages(passages, text, "", 0);
+        }
+    }
+
+    private String readText(byte[] bytes) {
+        var decoder = StandardCharsets.UTF_8.newDecoder();
         try {
-            text = clean(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString());
-        } catch (CharacterCodingException exception) {
+            if (bytes.length <= TEXT_READ_BUFFER) {
+                return clean(decoder.decode(ByteBuffer.wrap(bytes)).toString());
+            }
+            return readBoundedText(bytes, decoder);
+        } catch (IOException exception) {
             throw invalid("文本文档必须以 UTF-8 编码保存。");
         }
-        if (text.length() > MAX_TEXT_LENGTH) {
+    }
+
+    private String readBoundedText(byte[] bytes, CharsetDecoder decoder) throws IOException {
+        var text = new StringBuilder(Math.min(bytes.length, MAX_TEXT_LENGTH));
+        var buffer = new char[TEXT_READ_BUFFER];
+        int carry = 0;
+        try (var input = new InputStreamReader(new ByteArrayInputStream(bytes), decoder)) {
+            int read;
+            while ((read = input.read(buffer, carry, buffer.length - carry)) != -1) {
+                int length = read + carry;
+                char last = buffer[length - 1];
+                // The next read may start with the LF of a CRLF or the second UTF-16 code unit.
+                carry = last == '\r' || Character.isHighSurrogate(last) ? 1 : 0;
+                appendCleanText(text, new String(buffer, 0, length - carry));
+                if (carry != 0) {
+                    buffer[0] = last;
+                }
+            }
+            if (carry != 0) {
+                appendCleanText(text, String.valueOf(buffer[0]));
+            }
+        }
+        return text.toString();
+    }
+
+    private void appendCleanText(StringBuilder text, String raw) {
+        String normalized = clean(raw);
+        if (normalized.length() > MAX_TEXT_LENGTH - text.length()) {
             throw invalid("可索引文本超过 72,000 个字符，请拆分文档后重试。");
         }
-        if (!markdown) {
-            addPassages(passages, text, "", 0);
-            return;
-        }
+        text.append(normalized);
+    }
+
+    private void parseMarkdown(String text, List<Passage> passages) {
+        int bodyStart = 0;
         String section = "";
-        StringBuilder content = new StringBuilder();
-        String openingFence = "";
-        for (String line : text.split("\n", -1)) {
-            var fence = FENCE.matcher(line);
-            if (fence.matches()) {
-                String marker = fence.group(1);
-                if (openingFence.isEmpty()) {
-                    openingFence = marker;
-                } else if (marker.startsWith(openingFence) && fence.group(2).isBlank()) {
-                    openingFence = "";
-                }
-                content.append(line).append('\n');
-                continue;
-            }
-            var heading = HEADING.matcher(line);
-            if (openingFence.isEmpty() && heading.matches()) {
-                addPassages(passages, content.toString(), section, 0);
-                content.setLength(0);
-                section = sectionLabel(heading.group(1));
-            } else {
-                content.append(line).append('\n');
+        int level = 0;
+        for (var node = MARKDOWN.parse(text).getFirstChild(); node != null; node = node.getNext()) {
+            if (node instanceof Heading heading) {
+                var spans = heading.getSourceSpans();
+                var last = spans.getLast();
+                addMarkdownSection(passages, text.substring(bodyStart, spans.getFirst().getInputIndex()), section,
+                        level >= heading.getLevel());
+                section = clean(HEADING_TEXT.render(heading)).strip();
+                level = heading.getLevel();
+                bodyStart = last.getInputIndex() + last.getLength();
             }
         }
-        addPassages(passages, content.toString(), section, 0);
+        addMarkdownSection(passages, text.substring(bodyStart), section, true);
+    }
+
+    private void addMarkdownSection(List<Passage> passages, String body, String heading, boolean leaf) {
+        // Contentless parent headings name a group; contentless leaves can carry the whole instruction.
+        String text = leaf && body.isBlank() ? heading : body;
+        addPassages(passages, text, sectionLabel(heading), 0);
     }
 
     private void parseDocx(byte[] bytes, List<Passage> passages) {
@@ -177,8 +243,7 @@ final class DocumentParser {
     }
 
     private String clean(String text) {
-        return text.replace("\r\n", "\n").replace('\r', '\n')
-                .replaceAll("[\\p{Cntrl}\\p{Cf}&&[^\n\t]]", "");
+        return NON_TEXT_CONTROLS.matcher(text.replace("\r\n", "\n").replace('\r', '\n')).replaceAll("");
     }
 
     private ApiProblem invalid(String message) {

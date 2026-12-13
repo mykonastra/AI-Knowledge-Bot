@@ -186,17 +186,17 @@ final class DocumentLibrary implements ApplicationRunner {
     private ChromaStore.IndexedDocument add(String workspace, String originalName, byte[] bytes,
                                             boolean archived, boolean reextract) {
         String title = parser.title(originalName);
-        boolean word = parser.isDocx(title);
-        if (reextract && !word) {
-            throw new ApiProblem(HttpStatus.UNPROCESSABLE_ENTITY, "重新提取仅支持 Word DOCX 文件。");
+        String revision = parser.extractionRevision(title);
+        if (reextract && revision == null) {
+            throw new ApiProblem(HttpStatus.UNPROCESSABLE_ENTITY, "重新提取支持 Word DOCX 和 Markdown 文件。");
         }
         String identity = workspace + "\n" + title + "\n" + ChromaStore.sha256(bytes);
         String legacyId = ChromaStore.sha256(identity.getBytes(StandardCharsets.UTF_8));
-        String docId = word
-                ? ChromaStore.sha256((identity + "\n" + DocxText.EXTRACTION_REVISION).getBytes(StandardCharsets.UTF_8))
+        String docId = revision != null
+                ? ChromaStore.sha256((identity + "\n" + revision).getBytes(StandardCharsets.UTF_8))
                 : legacyId;
-        // Ordinary retries find older Word imports. Re-extraction creates or reuses the current revision.
-        var ids = word && !reextract ? List.of(docId, legacyId) : List.of(docId);
+        // Ordinary retries find older imports. Re-extraction creates or reuses the current revision.
+        var ids = revision != null && !reextract ? List.of(docId, legacyId) : List.of(docId);
         String archive = archiveWorkspace(workspace);
         String target = archived ? archive : workspace;
         boolean uploadSlot = uploads.tryAcquire();
@@ -213,7 +213,7 @@ final class DocumentLibrary implements ApplicationRunner {
             }
             if (!locations.isEmpty()) {
                 if (reextract) {
-                    throw new ApiProblem(HttpStatus.CONFLICT, "这份 Word 文件已按当前规则收录到检索范围。");
+                    throw new ApiProblem(HttpStatus.CONFLICT, "这份文件已按当前规则收录到检索范围。");
                 }
                 throw new ApiProblem(HttpStatus.CONFLICT, archived
                         ? "这份文档已在检索范围内，可从文档列表归档。"

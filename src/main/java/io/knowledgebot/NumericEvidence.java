@@ -63,7 +63,8 @@ final class NumericEvidence {
                 || unsupported(draft, sources, NumericEvidence::thresholds)
                 || unsupported(draft, sources, text -> readTimeQuantities(RECURRING_INTERVAL, text))
                 || dropsRecurringInterval(draft, sources)
-                || reversesRelativeTiming(draft, sources);
+                || reversesRelativeTiming(draft, sources)
+                || ScheduleEvidence.conflicts(draft, sources);
     }
 
     private static <T> boolean unsupported(String draft, List<String> sources, Function<String, Stream<T>> read) {
@@ -139,7 +140,7 @@ final class NumericEvidence {
         normalized = HAN_QUANTITY.matcher(normalized).replaceAll(match -> hanNumber(match.group(1)));
         normalized = GROUPING_COMMA.matcher(normalized).replaceAll("");
         normalized = NUMERIC_SEPARATOR.matcher(normalized).replaceAll("$1");
-        return RATE_SPACE.matcher(normalized).replaceAll("$1");
+        return ScheduleEvidence.normalizeClockTimes(RATE_SPACE.matcher(normalized).replaceAll("$1"));
     }
 
     private static String hanNumber(String number) {

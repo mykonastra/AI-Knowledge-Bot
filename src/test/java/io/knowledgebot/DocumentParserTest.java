@@ -45,6 +45,66 @@ class DocumentParserTest {
     }
 
     @Test
+    void markdownReadsUnderlinedHeadingsAndKeepsLeafHeadingsWithNoBody() {
+        String fixture = """
+                值班规范
+                ========
+
+                日志留存
+                --------
+
+                保留审核记录。
+
+                ## OPS-212 临时日志最多保留 7 天 ##
+                ## OPS-213 授权必须在 2 小时内完成
+                """;
+        var passages = parser.parse("值班.md", fixture.getBytes(StandardCharsets.UTF_8));
+        assertThat(passages).containsExactly(
+                new DocumentParser.Passage("保留审核记录。", "日志留存", 0, 1),
+                new DocumentParser.Passage("OPS-212 临时日志最多保留 7 天", "OPS-212 临时日志最多保留 7 天", 0, 2),
+                new DocumentParser.Passage("OPS-213 授权必须在 2 小时内完成", "OPS-213 授权必须在 2 小时内完成", 0, 3));
+    }
+
+    @Test
+    void markdownKeepsIndentedExamplesAndQuotedHeadingsInTheirOriginalSection() {
+        String fixture = """
+                ## 排查
+
+                    示例输出
+                    --------
+
+                > ## 外部记录
+                > 脚本输出。
+
+                ## 收尾
+
+                清理临时文件。
+                """;
+        var passages = parser.parse("值班.md", fixture.getBytes(StandardCharsets.UTF_8));
+        assertThat(passages).extracting(DocumentParser.Passage::section).containsExactly("排查", "收尾");
+        assertThat(passages.getFirst().text()).contains("示例输出\n    --------", "> ## 外部记录");
+    }
+
+    @Test
+    void plainTextNormalizesNewlinesAndSupplementaryCharactersAcrossReadBuffers() {
+        String prefix = " ".repeat(4094) + "前";
+        String raw = prefix + "\r\n后🧪正文";
+        var passages = parser.parse("清单.txt", raw.getBytes(StandardCharsets.UTF_8));
+        assertThat(passages).containsExactly(new DocumentParser.Passage("前\n后🧪正文", "", 0, 1));
+
+        var withFormatControl = parser.parse("清单.txt", (prefix + "\uDB40\uDC01🧪").getBytes(StandardCharsets.UTF_8));
+        assertThat(withFormatControl).extracting(DocumentParser.Passage::text).containsExactly("前🧪");
+    }
+
+    @Test
+    void largeTextBudgetCountsNormalizedCharacters() {
+        assertThat(parser.parse("清单.txt", ("\ufeff".repeat(72_001) + "正文").getBytes(StandardCharsets.UTF_8)))
+                .extracting(DocumentParser.Passage::text).containsExactly("正文");
+        assertThatThrownBy(() -> parser.parse("清单.txt", "a".repeat(72_001).getBytes(StandardCharsets.UTF_8)))
+                .isInstanceOf(ApiProblem.class).hasMessageContaining("72,000");
+    }
+
+    @Test
     void pdfReferencesOriginalPages() throws Exception {
         var output = new ByteArrayOutputStream();
         try (var pdf = new PDDocument()) {
@@ -172,7 +232,7 @@ class DocumentParserTest {
     void rejectsInvalidUtf8UnsupportedFilesAndEmptyText() {
         assertThatThrownBy(() -> parser.parse("a.txt", new byte[]{(byte) 0xff})).isInstanceOf(ApiProblem.class);
         assertThatThrownBy(() -> parser.parse("a.html", new byte[]{1})).isInstanceOf(ApiProblem.class);
-        assertThatThrownBy(() -> parser.parse("a.md", "  \n# Empty".getBytes(StandardCharsets.UTF_8))).isInstanceOf(ApiProblem.class);
+        assertThatThrownBy(() -> parser.parse("a.md", "  \n### ".getBytes(StandardCharsets.UTF_8))).isInstanceOf(ApiProblem.class);
     }
 
     private byte[] docx(String xml) throws Exception {

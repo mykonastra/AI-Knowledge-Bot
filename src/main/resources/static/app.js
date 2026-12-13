@@ -791,7 +791,8 @@ function closeReader(restoreFocus = false) {
 function openReader(id, title, part, origin, { source = null, archived = false } = {}) {
     closeReader();
     const reader = {
-        id, origin, scope: state.scope, archived, highlight: source?.match ? source : null, controller: null,
+        id, origin, scope: state.scope, archived, controller: null,
+        highlight: source?.match ? { part: source.part, textMatch: source.match, excerpt: source.excerpt } : null,
         previous: null, next: null, chunks: 0, summary: '', retry: null, document: null,
         outline: null, navigationController: null
     };
@@ -878,10 +879,30 @@ function clearReaderContent(reader) {
     ui.readerParts.replaceChildren();
 }
 
-async function loadReaderPage(reader, part, locate = false) {
+function readerMatch(highlight, part, text) {
+    return highlight?.part === part && (highlight.excerpt === undefined || highlight.excerpt === text)
+        ? highlight : null;
+}
+
+function updateReaderHighlight(reader, highlight) {
+    if (reader.highlight === highlight) return;
+    for (const part of new Set([reader.highlight?.part, highlight?.part])) {
+        const card = ui.readerParts.querySelector(`[data-part="${part}"]`);
+        if (!card) continue;
+        const heading = card.querySelector('.source-title');
+        const excerpt = card.querySelector('.source-excerpt');
+        const match = readerMatch(highlight, part, excerpt.textContent);
+        markText(heading, heading.textContent, match?.sectionMatch);
+        markText(excerpt, excerpt.textContent, match?.textMatch);
+    }
+    reader.highlight = highlight;
+}
+
+async function loadReaderPage(reader, part, locate = false, highlight = reader.highlight) {
     if (state.reader !== reader || reader.controller) return;
     reader.retry = null;
     if (locate && focusReaderPart(part)) {
+        updateReaderHighlight(reader, highlight);
         ui.readerJumpPart.value = part;
         ui.readerStatus.textContent = reader.summary;
         updateReaderControls(reader);
@@ -897,6 +918,7 @@ async function loadReaderPage(reader, part, locate = false) {
         if (state.reader !== reader || reader.controller !== controller) return;
         reader.archived = archived;
         reader.document = loaded;
+        reader.highlight = highlight;
         const first = passages[0].part;
         const last = passages.at(-1).part;
         reader.chunks = loaded.chunks;
@@ -912,17 +934,19 @@ async function loadReaderPage(reader, part, locate = false) {
             const card = create('details', 'source-card reader-passage');
             card.dataset.part = passage.part;
             const summary = create('summary');
+            const heading = create('strong', 'source-title');
+            const match = readerMatch(highlight, passage.part, passage.text);
+            markText(heading, passageLocation(passage), match?.sectionMatch);
             summary.append(
                 create('span', 'source-number', String(passage.part)),
-                create('strong', 'source-title', passageLocation(passage))
+                heading
             );
             card.open = passage.part === (locate ? part : first);
-            const hasHighlight = reader.highlight?.part === passage.part && reader.highlight.excerpt === passage.text;
             const link = create('a', 'button small outline passage-link', '打开片段链接');
             link.href = passageLink(reader.scope, loaded.id, passage.part);
             link.target = '_blank';
             link.rel = 'noopener';
-            card.append(summary, sourceExcerpt({ excerpt: passage.text, match: hasHighlight ? reader.highlight.match : null }), link);
+            card.append(summary, sourceExcerpt({ excerpt: passage.text, match: match?.textMatch }), link);
             cards.append(card);
         }
         byId('evidence').scrollTop = 0;
@@ -932,7 +956,7 @@ async function loadReaderPage(reader, part, locate = false) {
     } catch (error) {
         if (state.reader === reader && reader.controller === controller) {
             if ([401, 403, 404].includes(error.status)) clearReaderContent(reader);
-            if (retryableRequest(error.status)) reader.retry = { part, locate };
+            if (retryableRequest(error.status)) reader.retry = { part, locate, highlight };
             ui.readerStatus.textContent = error.status ? error.message : '暂时无法读取文档，请稍后重试。';
         }
     } finally {
@@ -952,17 +976,9 @@ function readerPositionRow(reader, entry) {
     const label = entry.page > 0 ? `第 ${entry.page} 页` : entry.section || '正文';
     markText(title, label, entry.sectionMatch);
     button.append(title, create('small', null, `片段 ${entry.part}`));
-    button.addEventListener('click', async () => {
-        const located = await loadReaderPage(reader, entry.part, true);
-        if (!located || state.reader !== reader) return;
-        reader.highlight = null;
-        for (const card of ui.readerParts.children) {
-            const selected = Number(card.dataset.part) === entry.part;
-            const heading = card.querySelector('.source-title');
-            const excerpt = card.querySelector('.source-excerpt');
-            markText(heading, heading.textContent, selected ? entry.sectionMatch : null);
-            markText(excerpt, excerpt.textContent, selected ? entry.textMatch : null);
-        }
+    button.addEventListener('click', () => {
+        const highlight = entry.sectionMatch || entry.textMatch ? entry : null;
+        void loadReaderPage(reader, entry.part, true, highlight);
     });
     row.append(button);
     return row;
@@ -1343,7 +1359,7 @@ async function runUploadBatch(batch) {
                     }
                     const form = new FormData();
                     form.append('file', item.file);
-                    const reextract = batch.reextract && /\.docx$/i.test(item.file.name);
+                    const reextract = batch.reextract && /\.(?:docx|md)$/i.test(item.file.name);
                     const path = reextract ? collection + '?reextract=true' : collection;
                     const response = await requests(endpoint(path), { method: 'POST', headers: csrfHeaders(), body: form });
                     const confirmation = await response.json();
@@ -1420,7 +1436,7 @@ ui.readerJump.addEventListener('submit', event => {
 });
 ui.readerRetry.addEventListener('click', () => {
     const reader = state.reader;
-    if (reader?.retry) void loadReaderPage(reader, reader.retry.part, reader.retry.locate);
+    if (reader?.retry) void loadReaderPage(reader, reader.retry.part, reader.retry.locate, reader.retry.highlight);
 });
 ui.readerReplace.addEventListener('click', confirmReplacement);
 ui.readerTools.addEventListener('toggle', () => {

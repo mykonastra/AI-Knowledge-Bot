@@ -625,6 +625,64 @@ class AnswersTest {
         assertThat(events.getLast().data().toString()).contains("outcome=excerpt");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "每周二、周四 16:00–14:00 可常规发布。",
+            "每周二、周四从 16:00 开始，到 14:00 结束。",
+            "每周二、周五 14:00–16:00 可常规发布。",
+            "每周二、周三 14:00–16:00 可常规发布。"
+    })
+    void checksTheOrderAndWeekdaysOfAnExplicitReleaseWindow(String answer) {
+        retrievedMatch(0.25, "常规发布窗口为每周二、周四 14:00–16:00。周五冻结常规发布。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"" + answer + "\",\"citations\":[1]}")));
+
+        var result = events("何时可常规发布？", List.of("doc"), Mode.ANSWER);
+
+        assertThat(result.getLast().data().toString()).contains("outcome=excerpt", "fallback=quantityMismatch");
+        assertThat(result.get(result.size() - 2).data().toString()).contains("每周二、周四 14:00–16:00");
+    }
+
+    @Test
+    void checksWeekdaysAgainstTheCorrespondingWindowInTheSameSentence() {
+        retrievedMatch(0.25, "周二 14:00–16:00 可发布，周四 18:00–20:00 可发布。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"周四 14:00 到 16:00 可以发布。\",\"citations\":[1]}")));
+
+        assertThat(events("周四几点可以发布？", List.of("doc"), Mode.ANSWER).getLast().data().toString())
+                .contains("outcome=excerpt", "fallback=quantityMismatch");
+    }
+
+    @Test
+    void acceptsEquivalentClockNotationAndWeekdayLists() {
+        retrievedMatch(0.25, "常规发布窗口为星期二、星期四 09:00–12:00。周五冻结常规发布。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"每周二和四的 ９：００至１２：００可以发布。\",\"citations\":[1]}")));
+
+        assertThat(events("哪天几点可以发布？", List.of("doc"), Mode.ANSWER).getLast().data().toString())
+                .contains("outcome=answered", "cited=[1]");
+    }
+
+    @Test
+    void rejectsChangingAClockDeadlineFromBeforeToAfter() {
+        retrievedMatch(0.25, "接班人于 18:00 前确认告警可达。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"接班人应于 18:00 之后确认告警可达。\",\"citations\":[1]}")));
+
+        assertThat(events("几点前要确认告警？", List.of("doc"), Mode.ANSWER).getLast().data().toString())
+                .contains("outcome=excerpt", "fallback=quantityMismatch");
+    }
+
+    @Test
+    void aNextDayWindowWithIncreasingClockTimesDoesNotBecomeASameDayWindow() {
+        retrievedMatch(0.25, "维护从 09:00 到次日 12:00。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"维护时间为 09:00 至 12:00。\",\"citations\":[1]}")));
+
+        assertThat(events("维护窗口是什么？", List.of("doc"), Mode.ANSWER).getLast().data().toString())
+                .contains("outcome=excerpt", "fallback=quantityMismatch");
+    }
+
     @Test
     void anIdentifierSupportedByAHeadingIsNotAnUnsubstantiatedQuantity() {
         var scope = List.of("manual");
