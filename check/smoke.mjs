@@ -56,13 +56,13 @@ function ask(question, selection = {}, includeCsrf = true) {
     return request('/api/workspaces/demo/ask', { method: 'POST', headers, body: JSON.stringify({ question, ...selection }) });
 }
 
-async function events(response) {
+async function events(response, terminal = 'done') {
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type'), /^text\/event-stream/);
     assert.equal(response.headers.get('x-accel-buffering'), 'no');
     const result = parseEvents(await response.text());
     assert.equal(result[0].name, 'status');
-    assert.equal(result.at(-1).name, 'done', JSON.stringify(result.at(-1)));
+    assert.equal(result.at(-1).name, terminal, JSON.stringify(result.at(-1)));
     return result;
 }
 
@@ -117,10 +117,13 @@ assert.deepEqual(new Set(search[1].data.map(source => source.documentId)), new S
 assert.ok(search[1].data.some(source => source.excerpt.includes('14:00')));
 assert.ok(search[1].data.some(source => source.excerpt.includes('2%')));
 
-const absent = await events(await ask(searchQuestion,
-    { documentIds: ['e'.repeat(64), 'f'.repeat(64)], mode: 'search' }));
-assert.equal(absent.at(-1).data.outcome, 'insufficient');
-assert.deepEqual(absent[1].data, []);
+const missing = 'e'.repeat(64);
+for (const documentIds of [[missing], [release.id, missing]]) {
+    const absent = await events(await ask(searchQuestion, { documentIds, mode: 'search' }), 'failure');
+    assert.deepEqual(absent.map(event => event.name), ['status', 'failure']);
+    assert.equal(absent[1].data.status, 409);
+    assert.equal(absent[1].data.code, 'documentScopeChanged');
+}
 assert.equal((await ask(searchQuestion, { documentId: release.id, documentIds: [rollback.id] })).status, 400);
 
 const compound = await events(await ask('P1 故障响应时限和复盘要求分别是什么？', { mode: 'search' }));

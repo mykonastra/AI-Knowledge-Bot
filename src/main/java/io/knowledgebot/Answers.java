@@ -83,6 +83,7 @@ final class Answers {
     private record PromptInput(String question,
                                @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> previousQuestions,
                                List<PromptSource> sources) {}
+    private record CitationSpan(int number, int start, int end) {}
 
     Answers(ChromaStore store, DocumentCodeIndex codeIndex, QueryEmbeddings embeddings, OllamaChatModel chat,
             InferenceGate inference, ObjectMapper json, KnowledgeSettings settings) {
@@ -104,8 +105,7 @@ final class Answers {
         Flux<ServerSentEvent<Object>> answerEvents = Flux.concat(
                         Flux.just(event("status", Map.of("stage", "retrieving"))),
                         retrieval.flatMapMany(found -> mode == Mode.ANSWER ? answer(context, found, request.streamDraft()) : search(found)))
-                .onErrorResume(ApiProblem.class, error -> Flux.just(event("failure",
-                        Map.of("message", error.getMessage(), "status", error.status().value()))))
+                .onErrorResume(ApiProblem.class, error -> Flux.just(failureEvent(error)))
                 .onErrorResume(error -> {
                     // Keep question, excerpts and provider payloads out of the logs.
                     LOG.warn("Answer stream failed ({})", error.getClass().getSimpleName());
@@ -122,9 +122,13 @@ final class Answers {
         return Mono.fromCallable(() -> inference.lookup(operation)).subscribeOn(Schedulers.boundedElastic());
     }
 
-    private Mono<Retrieval> lookupStableIndex(String workspace, Supplier<Retrieval> operation) {
+    private Mono<Retrieval> lookupStableIndex(String workspace, List<String> documentIds, String validatedVersion,
+                                               Supplier<Retrieval> operation) {
         return lookup(() -> {
             String version = store.indexVersion(workspace);
+            if (!version.equals(validatedVersion)) {
+                store.requireDocuments(workspace, documentIds);
+            }
             var found = operation.get();
             if (!version.equals(store.indexVersion(workspace))) {
                 throw new ApiProblem(HttpStatus.CONFLICT, "文档在检索期间发生变化，请重试。");
@@ -139,6 +143,7 @@ final class Answers {
         // Reopen a restored collection on a first-page lookup. A continuation belongs to one index revision.
         for (int attempt = 0; attempt < 2; attempt++) {
             String version = store.indexVersion(workspace);
+            store.requireDocuments(workspace, documentIds);
             String key = version + "\n" + workspace + "\n" + scope + "\n" + phrase;
             int offset = cursorOffset(cursor, key);
             var page = store.findTextPage(workspace, documentIds, criterion.storagePattern(), offset, MAX_SOURCES);
@@ -185,16 +190,30 @@ final class Answers {
     }
 
     private Mono<Retrieval> retrieve(String workspace, QuestionContext context, List<String> documentIds, Mode mode) {
-        String question = context.retrievalText();
         var requestedCodes = context.requiredCodes();
         if (mode == Mode.SEARCH && requestedCodes.contains(context.question().toLowerCase(Locale.ROOT))) {
-            return lookupStableIndex(workspace, () -> searchCode(workspace, documentIds, context.question(), requestedCodes));
+            return lookupStableIndex(workspace, documentIds, "", () ->
+                    searchCode(workspace, documentIds, context.question(), requestedCodes));
         }
+        if (documentIds.isEmpty()) {
+            return retrieveRanked(workspace, context, documentIds, "");
+        }
+        return lookup(() -> {
+            String version = store.indexVersion(workspace);
+            store.requireDocuments(workspace, documentIds);
+            return version;
+        }).flatMap(version -> retrieveRanked(workspace, context, documentIds, version));
+    }
+
+    private Mono<Retrieval> retrieveRanked(String workspace, QuestionContext context, List<String> documentIds,
+                                          String validatedVersion) {
+        String question = context.retrievalText();
+        var requestedCodes = context.requiredCodes();
         // The permit covers Chroma operations. Waiting for Ollama uses neither a permit nor a worker thread.
         return embeddings.embedIfNeeded(workspace, question,
-                        () -> inference.lookup(() -> store.hasDocuments(workspace, documentIds)))
+                        () -> !documentIds.isEmpty() || inference.lookup(() -> store.hasDocuments(workspace, List.of())))
                 .subscribeOn(Schedulers.boundedElastic())
-                .flatMap(vector -> lookupStableIndex(workspace,
+                .flatMap(vector -> lookupStableIndex(workspace, documentIds, validatedVersion,
                         () -> vectorMatches(workspace, question, documentIds, requestedCodes, vector)))
                 .switchIfEmpty(Mono.just(new Retrieval(List.of(), requestedCodes)))
                 .onErrorResume(QueryEmbeddings.Unavailable.class, error -> {
@@ -204,7 +223,8 @@ final class Answers {
                         return Mono.error(busy == null ? error : busy);
                     }
                     String fallback = busy == null ? "embeddingUnavailable" : "embeddingBusy";
-                    return lookupStableIndex(workspace, () -> fallbackForCodes(workspace, documentIds, requestedCodes, fallback));
+                    return lookupStableIndex(workspace, documentIds, validatedVersion,
+                            () -> fallbackForCodes(workspace, documentIds, requestedCodes, fallback));
                 });
     }
 
@@ -463,8 +483,9 @@ final class Answers {
             return originalExcerpts(supportingSources, "quantityMismatch");
         }
         StringBuilder rendered = new StringBuilder(answer);
-        cited.forEach(number -> rendered.append('[').append(number).append(']'));
-        return Flux.just(event("replace", Map.of("text", rendered.toString())), done("answered", cited));
+        var spans = new ArrayList<CitationSpan>(cited.size());
+        cited.forEach(number -> spans.add(appendCitation(rendered, number)));
+        return Flux.just(citedReplacement(rendered, spans), done("answered", cited));
     }
 
     private Set<String> sourceCodes(Source source) {
@@ -472,11 +493,29 @@ final class Answers {
     }
 
     private Flux<ServerSentEvent<Object>> originalExcerpts(List<Source> supportingSources, String fallback) {
-        String excerpts = supportingSources.stream().map(source -> excerptWithLabel(source) + "[" + source.number() + "]")
-                .collect(Collectors.joining("\n\n"));
-        Set<Integer> cited = supportingSources.stream().map(Source::number).collect(Collectors.toCollection(LinkedHashSet::new));
+        var excerpts = new StringBuilder();
+        var spans = new ArrayList<CitationSpan>(supportingSources.size());
+        var cited = new LinkedHashSet<Integer>();
+        for (Source source : supportingSources) {
+            if (!excerpts.isEmpty()) {
+                excerpts.append("\n\n");
+            }
+            excerpts.append(excerptWithLabel(source));
+            spans.add(appendCitation(excerpts, source.number()));
+            cited.add(source.number());
+        }
         var completion = event("done", Map.of("outcome", "excerpt", "cited", cited, "fallback", fallback));
-        return Flux.just(event("replace", Map.of("text", excerpts)), completion);
+        return Flux.just(citedReplacement(excerpts, spans), completion);
+    }
+
+    private CitationSpan appendCitation(StringBuilder text, int number) {
+        int start = text.length();
+        text.append('[').append(number).append(']');
+        return new CitationSpan(number, start, text.length());
+    }
+
+    private ServerSentEvent<Object> citedReplacement(StringBuilder text, List<CitationSpan> spans) {
+        return event("replace", Map.of("text", text.toString(), "citationSpans", List.copyOf(spans)));
     }
 
     private String excerptWithLabel(Source source) {
@@ -497,6 +536,16 @@ final class Answers {
 
     private ServerSentEvent<Object> done(String outcome, Set<Integer> cited) {
         return event("done", Map.of("outcome", outcome, "cited", cited));
+    }
+
+    private ServerSentEvent<Object> failureEvent(ApiProblem error) {
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("message", error.getMessage());
+        payload.put("status", error.status().value());
+        if (error.code() != null) {
+            payload.put("code", error.code());
+        }
+        return event("failure", payload);
     }
 
     private ServerSentEvent<Object> event(String name, Object data) {

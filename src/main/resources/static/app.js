@@ -8,6 +8,8 @@ const ui = {
     exportSession: byId('export-session'),
     list: byId('document-list'), file: byId('file'), count: byId('document-count'),
     upload: byId('upload'), refreshLibrary: byId('library-refresh'), selectionRequired: byId('selection-required'),
+    confirmRemaining: byId('confirm-remaining'), selectionMessage: byId('selection-message'),
+    reviewDocuments: byId('review-documents'), libraryToggle: byId('library-toggle'),
     uploadDestination: byId('upload-destination'), uploadArchived: byId('upload-archived'),
     uploadReextractChoice: byId('upload-reextract-choice'), uploadReextract: byId('upload-reextract'),
     libraryStatus: byId('library-status'), reachability: byId('reachability'),
@@ -25,7 +27,7 @@ const ui = {
 const state = {
     session: null, scope: null, documentIds: new Set(), documents: [], turns: [], active: null,
     sourceTurn: null, reader: null, loading: false, writing: false, listVersion: 0, listTag: null,
-    selectionRequired: false, previousQuestions: [], uploadBatch: null, archiveVersion: 0
+    selectionRequired: false, selectionNeedsList: false, previousQuestions: [], uploadBatch: null, archiveVersion: 0
 };
 const indexingDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' });
 const pendingPassageKey = 'kb.pending-passage';
@@ -162,6 +164,11 @@ function updateComposer() {
     ui.uploadReextractChoice.hidden = ui.uploadDestination.hidden || !ui.uploadArchived.checked;
     ui.refreshLibrary.disabled = !visibleScope() || state.loading || state.writing || !!state.active;
     ui.selectionRequired.hidden = !state.selectionRequired;
+    ui.selectionMessage.textContent = state.selectionNeedsList ? '所选文档范围已变化，请先刷新列表。'
+        : state.documentIds.size ? '所选文档范围已变化，请重新确认。' : '所选文档已移出，请重新选择检索范围。';
+    ui.confirmRemaining.hidden = !state.documentIds.size || state.selectionNeedsList;
+    ui.confirmRemaining.disabled = state.loading || state.writing || !!state.active;
+    ui.reviewDocuments.disabled = ui.confirmRemaining.disabled;
     updateUploadControls();
     if (state.reader) updateReplacementControl(state.reader);
 }
@@ -233,6 +240,7 @@ function renderDocuments() {
         reset.addEventListener('click', () => {
             state.documentIds.clear();
             state.selectionRequired = false;
+            state.selectionNeedsList = false;
             renderSelection();
         });
         all.append(reset);
@@ -277,7 +285,7 @@ function documentRow(doc, { archived = false, distinguishVersion = false } = {})
         checkbox.addEventListener('change', () => {
             if (checkbox.checked) state.documentIds.add(doc.id);
             else state.documentIds.delete(doc.id);
-            state.selectionRequired = false;
+            if (state.documentIds.size && !state.selectionNeedsList) state.selectionRequired = false;
             renderSelection();
         });
         label.append(checkbox);
@@ -314,7 +322,7 @@ function documentRow(doc, { archived = false, distinguishVersion = false } = {})
 function applyDocumentList(documents) {
     const ids = new Set(documents.map(doc => doc.id));
     const kept = new Set([...state.documentIds].filter(id => ids.has(id)));
-    if (state.documentIds.size && !kept.size) state.selectionRequired = true;
+    if (kept.size < state.documentIds.size) state.selectionRequired = true;
     state.documentIds = kept;
     state.documents = documents;
     if (state.reader && !state.reader.archived && !ids.has(state.reader.id)) closeReader();
@@ -367,11 +375,16 @@ async function loadDocuments() {
         const response = await requests(endpoint('documents'), {
             headers: tag ? { 'If-None-Match': tag } : {}, allowNotModified: Boolean(tag)
         });
-        if (response.status === 304) return version === state.listVersion && 'unchanged';
+        if (response.status === 304) {
+            if (version !== state.listVersion) return false;
+            state.selectionNeedsList = false;
+            return 'unchanged';
+        }
         const documents = await response.json();
         if (version !== state.listVersion) return false;
         state.listTag = response.headers.get('ETag');
         applyDocumentList(documents);
+        state.selectionNeedsList = false;
         redraw = true;
         return 'updated';
     } catch (error) {
@@ -380,6 +393,7 @@ async function loadDocuments() {
                 applyDocumentList([]);
                 state.listTag = null;
                 state.selectionRequired = false;
+                state.selectionNeedsList = false;
                 state.uploadBatch = null;
                 clearArchive();
                 clearTurns();
@@ -422,6 +436,7 @@ function selectWorkspace(scope) {
     state.scope = scope;
     state.listTag = null;
     state.selectionRequired = false;
+    state.selectionNeedsList = false;
     state.documentIds.clear();
     state.documents = [];
     clearArchive();
@@ -547,7 +562,9 @@ function appendTurn(question, mode, previousQuestions, streamDraft) {
     const turn = {
         row, question, mode, status, content, evidenceButton, exportButton, followupButton,
         workspace: state.scope, documentIds: [...state.documentIds], previousQuestions, streamDraft,
-        text: '', sources: [], cited: [], missingCodes: [], final: false, draftFrame: null, draftNode: null, pendingDraft: ''
+        documentTitles: state.documents.filter(doc => state.documentIds.has(doc.id)).map(doc => doc.title),
+        text: '', sources: [], cited: [], citationSpans: [], missingCodes: [], final: false,
+        draftFrame: null, draftNode: null, pendingDraft: ''
     };
     evidenceButton.addEventListener('click', () => setEvidence(turn, turn.cited[0] ?? 1, true));
     exportButton.addEventListener('click', () => exportTurn(turn));
@@ -622,7 +639,7 @@ async function loadLookupPage(turn, index, cursor) {
         await readEvents(response.body, (event, data) => {
             if (event === 'sources') sources = data;
             if (event === 'replace') text = data.text;
-            if (event === 'failure') throw Object.assign(new Error(data.message), { status: data.status });
+            if (event === 'failure') throw Object.assign(new Error(data.message), { status: data.status, code: data.code });
             if (event === 'done') {
                 completion = data;
                 return true;
@@ -647,7 +664,7 @@ async function loadLookupPage(turn, index, cursor) {
         if (state.active !== run) return;
         if (error.status === 409) {
             if (state.sourceTurn === turn) closeReader();
-            pager.invalid = true;
+            pager.invalid = error.code !== 'documentScopeChanged';
             pager.previousCursor = null;
             pager.nextCursor = null;
             pager.notice.textContent = '';
@@ -655,6 +672,7 @@ async function loadLookupPage(turn, index, cursor) {
             turn.cited = [];
             turn.text = error.message;
             finishTurn(turn, 'failure', '查找范围已更新');
+            if (error.code === 'documentScopeChanged') refreshAfterScopeChange(turn);
         } else {
             pager.notice.textContent = run.controller.signal.aborted ? '已停止翻页' : error.message;
         }
@@ -666,6 +684,19 @@ async function loadLookupPage(turn, index, cursor) {
             updateComposer();
         }
     }
+}
+
+function renderCitedText(turn, reference) {
+    const parts = [];
+    let offset = 0;
+    for (const { number, start, end } of turn.citationSpans) {
+        if (!turn.cited.includes(number) || !Number.isInteger(start) || !Number.isInteger(end)
+            || start < offset || end > turn.text.length || turn.text.slice(start, end) !== `[${number}]`) continue;
+        parts.push(turn.text.slice(offset, start), reference(number));
+        offset = end;
+    }
+    parts.push(turn.text.slice(offset));
+    return parts;
 }
 
 function showAnswer(turn) {
@@ -687,21 +718,13 @@ function showAnswer(turn) {
         turn.content.textContent = turn.text;
         return;
     }
-    const nodes = [];
-    let offset = 0;
-    for (const match of turn.text.matchAll(/\[([1-4])\]/g)) {
-        const number = Number(match[1]);
-        if (!turn.cited.includes(number)) continue;
-        nodes.push(document.createTextNode(turn.text.slice(offset, match.index)));
-        offset = match.index + match[0].length;
+    turn.content.replaceChildren(...renderCitedText(turn, number => {
         const cite = create('button', 'cite', String(number));
         cite.type = 'button';
         cite.setAttribute('aria-label', `查看引用 ${number}`);
         cite.addEventListener('click', () => setEvidence(turn, number, true));
-        nodes.push(cite);
-    }
-    nodes.push(document.createTextNode(turn.text.slice(offset)));
-    turn.content.replaceChildren(...nodes);
+        return cite;
+    }));
 }
 
 function missingLookupText(turn) {
@@ -1037,14 +1060,16 @@ async function loadReaderNavigation(reader, phrase = '') {
 
 function turnText(turn) {
     const searching = turn.mode !== 'answer';
+    const scope = '检索范围　' + (turn.documentTitles.length ? turn.documentTitles.join('、') : '全部文档');
+    const reference = number => searching ? `[${number}]` : `[引用 ${number}]`;
     const references = turn.sources.filter(source => searching || turn.cited.includes(source.number))
-        .map(source => `[${source.number}] ${source.title}（${passageLocation(source)}）\n${source.excerpt}\n${passageLink(turn.workspace, source.documentId, source.part)}`);
+        .map(source => `${reference(source.number)} ${source.title}（${passageLocation(source)}）\n${source.excerpt}\n${passageLink(turn.workspace, source.documentId, source.part)}`);
     const heading = turn.pager && !turn.pager.nav.hidden ? `命中原文（第 ${turn.pager.index + 1} 页）` : '命中原文';
     const history = turn.previousQuestions.length ? ['前文问题', ...turn.previousQuestions, ''] : [];
     const answerHeading = turn.status.dataset.outcome === 'excerpt' ? '原文摘录' : '回答';
     const coverage = searching && turn.missingCodes.length ? [missingLookupText(turn), ''] : [];
-    return (searching ? ['检索词', turn.question, '', ...coverage, heading, ...references]
-        : [...history, '问题', turn.question, '', answerHeading, turn.text, '', '引用', ...references]).join('\n');
+    return (searching ? ['检索词', turn.question, scope, '', ...coverage, heading, ...references]
+        : [...history, '问题', turn.question, scope, '', answerHeading, renderCitedText(turn, reference).join(''), '', '引用', ...references]).join('\n');
 }
 
 function downloadText(filename, text) {
@@ -1158,6 +1183,18 @@ function turnLabel(turn, outcome, fallback) {
     }[outcome];
 }
 
+function refreshAfterScopeChange(turn) {
+    if (state.documentIds.size === turn.documentIds.length && turn.documentIds.every(id => state.documentIds.has(id))) {
+        state.selectionRequired = true;
+        state.selectionNeedsList = true;
+    }
+    if (!ui.question.value.trim() && ui.mode.value === turn.mode && !state.previousQuestions.length) {
+        ui.question.value = turn.question;
+        setFollowup(turn.previousQuestions);
+    }
+    void loadDocuments();
+}
+
 function handleEvent(turn, event, data) {
     switch (event) {
         case 'status':
@@ -1176,6 +1213,7 @@ function handleEvent(turn, event, data) {
             if ('draft' in turn.status.dataset) turn.status.textContent = '正在核对';
             clearDraftRender(turn);
             turn.text = data.text;
+            turn.citationSpans = Array.isArray(data.citationSpans) ? data.citationSpans : [];
             showAnswer(turn);
             break;
         case 'done':
@@ -1193,9 +1231,10 @@ function handleEvent(turn, event, data) {
             finishTurn(turn, data.outcome, turnLabel(turn, data.outcome, data.fallback));
             break;
         case 'failure':
-            if (turn.pager && data.status === 409) turn.pager.invalid = true;
+            if (turn.pager && data.status === 409 && data.code !== 'documentScopeChanged') turn.pager.invalid = true;
             turn.text = data.message;
             finishTurn(turn, 'failure', turn.mode === 'answer' ? '问答未完成' : '检索未完成');
+            if (data.code === 'documentScopeChanged') refreshAfterScopeChange(turn);
             break;
     }
 }
@@ -1412,10 +1451,10 @@ window.addEventListener('hashchange', () => {
     const listing = link.scope !== 'demo' || state.session.demoEnabled ? selectWorkspace(link.scope) : undefined;
     void followPassageLink(link, listing);
 });
-byId('library-toggle').addEventListener('click', event => {
-    const expanded = event.currentTarget.getAttribute('aria-expanded') !== 'true';
-    event.currentTarget.setAttribute('aria-expanded', String(expanded));
-    event.currentTarget.closest('.library').dataset.expanded = String(expanded);
+ui.libraryToggle.addEventListener('click', () => {
+    const expanded = ui.libraryToggle.getAttribute('aria-expanded') !== 'true';
+    ui.libraryToggle.setAttribute('aria-expanded', String(expanded));
+    ui.libraryToggle.closest('.library').dataset.expanded = String(expanded);
 });
 byId('reset-chat').addEventListener('click', () => { clearTurns(); ui.question.focus(); });
 ui.exportSession.addEventListener('click', exportSession);
@@ -1455,6 +1494,17 @@ ui.readerOutline.addEventListener('click', () => {
     if (state.reader?.document) void loadReaderNavigation(state.reader);
 });
 ui.filter.addEventListener('input', renderDocuments);
+ui.reviewDocuments.addEventListener('click', () => {
+    if (ui.libraryToggle.getAttribute('aria-expanded') !== 'true') ui.libraryToggle.click();
+    const target = state.selectionNeedsList ? ui.refreshLibrary : ui.list.querySelector('.document-checkbox') ?? ui.refreshLibrary;
+    target.focus();
+});
+ui.confirmRemaining.addEventListener('click', () => {
+    if (ui.confirmRemaining.disabled || ui.confirmRemaining.hidden) return;
+    state.selectionRequired = false;
+    renderSelection();
+    ui.question.focus();
+});
 ui.archivePanel.addEventListener('toggle', () => void loadArchivedDocuments());
 ui.refreshLibrary.addEventListener('click', async () => {
     if (ui.refreshLibrary.disabled) return;

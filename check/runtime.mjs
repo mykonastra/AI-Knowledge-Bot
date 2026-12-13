@@ -135,7 +135,7 @@ try {
     assert.ok(cookie && csrfToken && csrfHeader);
     assert.equal(model, chatModel);
     const headers = { Cookie: cookie, [csrfHeader]: csrfToken, 'Content-Type': 'application/json', Accept: 'text/event-stream' };
-    async function ask(body) {
+    async function ask(body, terminal = 'done') {
         const response = await http('/api/workspaces/demo/ask', {
             method: 'POST', headers, body: JSON.stringify({ documentId: rollback.id, streamDraft: false, ...body })
         });
@@ -143,7 +143,7 @@ try {
         assert.match(response.headers.get('content-type'), /^text\/event-stream/);
         const events = parseEvents(await response.text());
         assert.equal(events[0]?.name, 'status');
-        assert.equal(events.at(-1)?.name, 'done', JSON.stringify(events));
+        assert.equal(events.at(-1)?.name, terminal, JSON.stringify(events));
         return events;
     }
 
@@ -200,6 +200,8 @@ try {
     generated = '每星期二和星期四的 14:00 至 16:00 可以常规发布。';
     const rightWindow = await ask(publication);
     assert.equal(rightWindow.at(-1).data.outcome, 'answered');
+    const citedWindow = rightWindow.find(event => event.name === 'replace').data;
+    assert.deepEqual(citedWindow.citationSpans.map(span => citedWindow.text.slice(span.start, span.end)), ['[1]']);
     assert.equal(chats, 9);
     console.log('The cited clock window rejects a nearby freeze day and accepts equivalent weekday notation.');
 
@@ -218,6 +220,18 @@ try {
     });
     assert.equal(within.status, 200);
     assert.deepEqual(await within.json(), [{ part: 2, page: 0, section: '回滚后的验证', sectionMatch: { start: 0, end: 6 } }]);
+    const withinAgain = await http(documentsPath + '/' + rollback.id + '/find', {
+        method: 'POST', headers: { ...headers, Accept: 'application/json' }, body: JSON.stringify({ phrase: '回滚后的验证' })
+    });
+    assert.equal(withinAgain.status, 200);
+    assert.deepEqual(await withinAgain.json(), [{ part: 2, page: 0, section: '回滚后的验证', sectionMatch: { start: 0, end: 6 } }]);
+    for (const mode of ['exact', 'search', 'answer']) {
+        const stale = await ask({ question: '2%', documentId: undefined, mode,
+            documentIds: [rollback.id, '0'.repeat(64)] }, 'failure');
+        assert.deepEqual(stale.map(event => event.name), ['status', 'failure']);
+        assert.equal(stale[1].data.status, 409);
+        assert.equal(stale[1].data.code, 'documentScopeChanged');
+    }
     assert.equal(chats, 9);
     console.log('Exact search, heading lookup, outline and passage reads work after losing the model again.');
 } catch (error) {

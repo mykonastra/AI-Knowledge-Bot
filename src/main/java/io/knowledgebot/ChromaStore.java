@@ -8,6 +8,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -91,6 +92,24 @@ final class ChromaStore {
                 "limit", 1, "include", List.of("metadatas")));
         JsonNode first = rows.path("metadatas").path(0);
         return matchesSelection(first, workspace, documentIds);
+    }
+
+    void requireDocuments(String workspace, List<String> documentIds) {
+        if (documentIds.isEmpty()) {
+            return;
+        }
+        var ids = documentIds.stream().map(id -> passageId(id, 1)).toList();
+        JsonNode rows = postToCollection("/get", Map.of("ids", ids, "where", searchScope(workspace, documentIds),
+                "include", List.of("metadatas")));
+        var active = new HashSet<String>();
+        for (JsonNode row : rows.path("metadatas")) {
+            if (row.path("part").asInt() == 1 && matchesSelection(row, workspace, documentIds)) {
+                active.add(row.path("document_id").asText());
+            }
+        }
+        if (!active.containsAll(documentIds)) {
+            throw new ApiProblem(HttpStatus.CONFLICT, "部分所选文档已不在检索范围，请重新确认。", "documentScopeChanged");
+        }
     }
 
     Optional<DocumentContent> content(String workspace, String docId) {

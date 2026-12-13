@@ -55,7 +55,6 @@
             <p class="library-hint selection-hint" id="document-scope-hint" hidden>可勾选多份文档。清空选择后检索全部。</p>
             <ul class="document-list" id="document-list" aria-label="选择检索范围" aria-describedby="document-scope-hint"></ul>
             <p class="library-hint" id="document-empty" role="status" hidden>没有文件名匹配。</p>
-            <p class="library-status" id="selection-required" role="status" data-error="true" hidden>所选文档已移除，请重新选择文档或检索全部。</p>
             <p class="library-status" id="library-status" role="status"></p>
             <ul class="upload-errors" id="upload-errors" aria-label="上传失败的文件"></ul>
             <div class="upload-actions" id="upload-actions" hidden>
@@ -108,6 +107,13 @@
         </div>
         <div class="composer-area">
             <form class="composer" id="ask-form">
+                <div class="scope-review" id="selection-required" hidden>
+                    <span id="selection-message" role="status"></span>
+                    <div class="scope-review-actions">
+                        <button class="button small" id="review-documents" type="button">查看文档</button>
+                        <button class="button small outline" id="confirm-remaining" type="button" hidden>使用剩余文档</button>
+                    </div>
+                </div>
                 <div class="followup-context" id="followup-context" hidden>
                     <span class="followup-context-label">前文</span>
                     <span class="followup-context-text" id="followup-context-text"></span>

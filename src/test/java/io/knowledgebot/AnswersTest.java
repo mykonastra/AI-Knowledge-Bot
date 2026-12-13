@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 
 import io.knowledgebot.Answers.Mode;
@@ -21,15 +22,19 @@ import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.ai.ollama.OllamaChatModel;
 import org.springframework.ai.ollama.api.OllamaChatOptions;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.codec.ServerSentEvent;
 import reactor.core.publisher.Flux;
 import tools.jackson.databind.ObjectMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -62,32 +67,57 @@ class AnswersTest {
     }
 
     @Test
-    void rawSearchNeverGeneratesAndChecksTheIndexAgainAfterADeletion() {
+    void rawSearchRejectsAnInvalidatedScopeEvenWhenItsEmbeddingIsCached() {
         List<String> scope = List.of("doc-a", "doc-b");
-        when(store.hasDocuments("github-101", scope)).thenReturn(true);
         when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
         when(store.query(eq("github-101"), eq(scope), any(float[].class), eq(4)))
-                .thenReturn(List.of(new ChromaStore.Match("doc-a", "排班制度", "交接", 0, 1, "应当交接。", 0.25)))
-                .thenReturn(List.of());
+                .thenReturn(List.of(new ChromaStore.Match("doc-a", "排班制度", "交接", 0, 1, "应当交接。", 0.25)));
         var matches = events("几点交班？", scope, Mode.SEARCH);
         assertThat(matches).extracting(ServerSentEvent::event).containsExactly("status", "sources", "done");
         assertThat(matches.get(1).data().toString()).contains("排班制度");
         assertThat(matches.getLast().data().toString()).contains("outcome=matched", "cited=[]");
 
+        doThrow(new ApiProblem(HttpStatus.CONFLICT, "文档范围变化", "documentScopeChanged"))
+                .when(store).requireDocuments("github-101", scope);
         var afterDeletion = events("几点交班？", scope, Mode.SEARCH);
-        assertThat(afterDeletion).extracting(ServerSentEvent::event).containsExactly("status", "sources", "replace", "done");
-        assertThat(afterDeletion.get(1).data()).isEqualTo(List.of());
-        assertThat(afterDeletion.getLast().data().toString()).contains("outcome=insufficient");
-        verify(store).hasDocuments("github-101", scope);
-        verify(store, times(2)).query(eq("github-101"), eq(scope), any(float[].class), eq(4));
+        assertThat(afterDeletion).extracting(ServerSentEvent::event).containsExactly("status", "failure");
+        assertThat(afterDeletion.getLast().data().toString()).contains("status=409", "code=documentScopeChanged");
+        verify(store, times(2)).requireDocuments("github-101", scope);
+        verify(store).query(eq("github-101"), eq(scope), any(float[].class), eq(4));
         verifyNoInteractions(chat);
     }
 
     @Test
     void aColdSearchWithNoAccessibleDocumentsSkipsBothModels() {
-        var events = events("几点交班？", List.of("missing-a", "missing-b"), Mode.SEARCH);
+        var events = events("几点交班？", List.of(), Mode.SEARCH);
         assertThat(events.getLast().data().toString()).contains("outcome=insufficient");
         verifyNoInteractions(chat, embeddings);
+    }
+
+    @Test
+    void aScopeMutationDuringEmbeddingIsRevalidatedBeforeReturningEvidence() {
+        String workspace = "github-101";
+        var scope = List.of("manual", "policy");
+        var revision = new AtomicReference<>("before");
+        when(store.indexVersion(workspace)).thenAnswer(invocation -> revision.get());
+        doAnswer(invocation -> {
+            if (revision.get().equals("after")) {
+                throw new ApiProblem(HttpStatus.CONFLICT, "文档范围变化", "documentScopeChanged");
+            }
+            return null;
+        }).when(store).requireDocuments(workspace, scope);
+        when(embeddings.embed(anyString())).thenAnswer(invocation -> {
+            revision.set("after");
+            return new float[]{1f};
+        });
+
+        var result = events("核对工单的办理要求。", scope, Mode.ANSWER);
+
+        assertThat(result).extracting(ServerSentEvent::event).containsExactly("status", "failure");
+        assertThat(result.getLast().data().toString()).contains("status=409", "code=documentScopeChanged");
+        verify(store, times(2)).requireDocuments(workspace, scope);
+        verify(store, never()).query(anyString(), any(), any(), anyInt());
+        verifyNoInteractions(chat);
     }
 
     @Test
@@ -98,10 +128,10 @@ class AnswersTest {
         var modelReady = new CountDownLatch(1);
         var vectorLookups = new CountDownLatch(8);
         var passage = new ChromaStore.Match("manual", "手册", "P1", 0, 1, "P1 在 10 分钟内确认。", 0.25);
-        when(store.hasDocuments("github-101", scope)).thenAnswer(invocation -> {
+        doAnswer(invocation -> {
             preflights.countDown();
-            return true;
-        });
+            return null;
+        }).when(store).requireDocuments("github-101", scope);
         when(embeddings.embed(anyString())).thenAnswer(invocation -> {
             modelStarted.countDown();
             if (!modelReady.await(10, TimeUnit.SECONDS)) {
@@ -138,7 +168,6 @@ class AnswersTest {
     @Test
     void rawSearchReportsMissingIdentifiersAlongsideAvailableEvidence() {
         var scope = List.of("manual");
-        when(store.hasDocuments("github-101", scope)).thenReturn(true);
         when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
         when(store.query(eq("github-101"), eq(scope), any(float[].class), eq(8))).thenReturn(List.of(
                 new ChromaStore.Match("manual", "手册", "P1 故障", 0, 1, "P1 在 10 分钟内确认。", 0.25)));
@@ -183,7 +212,6 @@ class AnswersTest {
     void modelOutageCanReturnAnExcerptForACodeAppearingOnlyInTheFilename() {
         var documents = List.of("manual");
         var key = new ChromaStore.PassageKey("manual", 1);
-        when(store.hasDocuments("github-101", documents)).thenReturn(true);
         when(embeddings.embed(anyString())).thenThrow(new IllegalStateException("provider unavailable"));
         when(store.labels("github-101")).thenReturn(List.of(new ChromaStore.LabeledPassage(key, "OPS-286.txt", "")));
         when(store.passages("github-101", documents, List.of(key))).thenReturn(List.of(
@@ -199,7 +227,6 @@ class AnswersTest {
     @Test
     void anUnavailableEmbeddingModelCanStillReturnScopedOriginalsForAKnownCode() {
         var documents = List.of("manual");
-        when(store.hasDocuments("github-101", documents)).thenReturn(true);
         when(embeddings.embed(anyString())).thenThrow(new IllegalStateException("provider unavailable"));
         when(store.findText("github-101", documents, TextSearch.anyCode(List.of("ops-317")), 16))
                 .thenReturn(List.of(new ChromaStore.Match("manual", "规程", "故障", 0, 1,
@@ -218,7 +245,6 @@ class AnswersTest {
     @Test
     void anOccupiedModelSlotCanStillSearchByCode() {
         var documents = List.of("manual");
-        when(store.hasDocuments("github-101", documents)).thenReturn(true);
         when(store.findText("github-101", documents, TextSearch.anyCode(List.of("ops-317")), 16))
                 .thenReturn(List.of(new ChromaStore.Match("manual", "规程", "故障", 0, 1,
                         "OPS-317 登记处置状态。", Double.NaN)));
@@ -234,7 +260,7 @@ class AnswersTest {
     @Test
     void aStorageFailureDoesNotGetReportedAsAnEmbeddingFallback() {
         var documents = List.of("manual");
-        when(store.hasDocuments("github-101", documents)).thenThrow(new IllegalStateException("storage unavailable"));
+        doThrow(new IllegalStateException("storage unavailable")).when(store).requireDocuments("github-101", documents);
 
         var result = events("OPS-317 需要登记什么？", documents, Mode.ANSWER);
 
@@ -389,6 +415,39 @@ class AnswersTest {
     }
 
     @Test
+    void citationOffsetsIdentifyAppendedReferencesAndKeepLiteralBracketedNumbers() {
+        String literal = "将 🧰[1] 作为占位符。";
+        retrievedMatch(0.25, literal);
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"" + literal + "\",\"citations\":[1]}")));
+
+        var events = events();
+        var response = new ObjectMapper().valueToTree(events.get(events.size() - 2).data());
+
+        assertThat(response.path("text").asText()).isEqualTo(literal + "[1]");
+        assertThat(response.path("citationSpans").size()).isEqualTo(1);
+        var link = response.path("citationSpans").path(0);
+        assertThat(link.path("number").asInt()).isEqualTo(1);
+        assertThat(link.path("start").asInt()).isEqualTo(literal.length());
+        assertThat(link.path("end").asInt()).isEqualTo(literal.length() + 3);
+    }
+
+    @Test
+    void fallbackExcerptsAlsoDistinguishReferenceOffsetsFromTheOriginalText() {
+        String literal = "使用 🧰[1] 作为占位符。";
+        retrievedMatch(0.25, literal);
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.error(new IllegalStateException("Model unavailable")));
+
+        var events = events();
+        assertThat(events.getLast().data().toString()).contains("outcome=excerpt");
+        var response = new ObjectMapper().valueToTree(events.get(events.size() - 2).data());
+
+        assertThat(response.path("text").asText()).isEqualTo(literal + "[1]");
+        assertThat(response.path("citationSpans").size()).isEqualTo(1);
+        assertThat(response.path("citationSpans").path(0).path("start").asInt()).isEqualTo(literal.length());
+    }
+
+    @Test
     void concurrentInferenceReturnsBusyAndReleasesOnCompletion() {
         var gate = new InferenceGate();
         assertThat(gate.stream(() -> Flux.just(gate.run(() -> "nested")))
@@ -463,7 +522,6 @@ class AnswersTest {
     @Test
     void aFrequentCodeCannotFillTheWindowAndHideTheOtherCode() {
         var documents = List.of("manual");
-        when(store.hasDocuments("github-101", documents)).thenReturn(true);
         when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
         var frequent = IntStream.rangeClosed(1, 16)
                 .mapToObj(part -> new ChromaStore.Match("manual", "手册", "常见告警", 0, part,
@@ -686,7 +744,6 @@ class AnswersTest {
     @Test
     void anIdentifierSupportedByAHeadingIsNotAnUnsubstantiatedQuantity() {
         var scope = List.of("manual");
-        when(store.hasDocuments("github-101", scope)).thenReturn(true);
         when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
         when(store.query(eq("github-101"), eq(scope), any(float[].class), eq(8))).thenReturn(List.of(
                 new ChromaStore.Match("manual", "手册.md", "OPS-281 复核", 0, 1, "在 12 分钟内完成复核。", 0.25)));
@@ -702,7 +759,6 @@ class AnswersTest {
     @ValueSource(strings = {"P1 在 20 分钟内确认；P2 在 10 分钟内确认。", "两个确认时限分别是 20 分钟和 10 分钟。"})
     void swappedOrUnassignedDeadlinesFallBackEvenIfBothNumbersAreCited(String answer) {
         var scope = List.of("manual");
-        when(store.hasDocuments("github-101", scope)).thenReturn(true);
         when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
         when(store.query(eq("github-101"), eq(scope), any(float[].class), eq(8))).thenReturn(List.of(
                 new ChromaStore.Match("manual", "值班手册.md", "P1 响应", 0, 1, "P1 在 10 分钟内确认。", 0.25),
@@ -721,7 +777,6 @@ class AnswersTest {
     @ValueSource(strings = {"P1 在 10 分钟内确认，P2 在 20 分钟内确认。", "P1 在 10 分钟内确认。P2 在 20 分钟内确认。"})
     void correctlyAttributedDeadlinesInOnePassagePassVerification(String answer) {
         var scope = List.of("manual");
-        when(store.hasDocuments("github-101", scope)).thenReturn(true);
         when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
         when(store.query(eq("github-101"), eq(scope), any(float[].class), eq(8))).thenReturn(List.of(
                 new ChromaStore.Match("manual", "值班手册.md", "故障时限", 0, 1,
@@ -737,7 +792,6 @@ class AnswersTest {
     @Test
     void aSyncIntervalAndADifferentCodesDeadlineCanHaveTheSameDuration() {
         var scope = List.of("manual");
-        when(store.hasDocuments("github-101", scope)).thenReturn(true);
         when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
         when(store.query(eq("github-101"), eq(scope), any(float[].class), eq(8))).thenReturn(List.of(
                 new ChromaStore.Match("manual", "值班手册.md", "P1 响应", 0, 1,
@@ -770,7 +824,6 @@ class AnswersTest {
         var documents = List.of("doc");
         String latest = "它多久同步一次进展？";
         String earlier = "P1 故障需要在多久内确认？";
-        when(store.hasDocuments("github-101", documents)).thenReturn(true);
         when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
         when(store.query(eq("github-101"), eq(documents), any(float[].class), eq(8))).thenReturn(List.of(
                 new ChromaStore.Match("doc", "手册", "P2 故障", 0, 2, "P2 每 60 分钟同步。", 0.15),
@@ -813,7 +866,6 @@ class AnswersTest {
     }
 
     private void retrievedMatch(double distance, String text) {
-        when(store.hasDocuments("github-101", List.of("doc"))).thenReturn(true);
         when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
         when(store.query(eq("github-101"), eq(List.of("doc")), any(float[].class), eq(4))).thenReturn(List.of(
                 new ChromaStore.Match("doc", "title", "交班", 0, 1, text, distance)));

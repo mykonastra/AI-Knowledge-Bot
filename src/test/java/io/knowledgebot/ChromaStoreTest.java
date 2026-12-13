@@ -15,6 +15,7 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ChromaStoreTest {
     private static final String OLD = "11111111-1111-1111-1111-111111111111";
@@ -67,6 +68,50 @@ class ChromaStoreTest {
             assertThat(filters).hasSize(2);
             assertThat(json.readTree(filters.getFirst()).path("where")).isEqualTo(where);
             assertThat(json.readTree(filters.getLast()).path("where")).isEqualTo(where);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void scopeValidationRequiresPartOneForEveryRequestedDocumentInTheCurrentWorkspace() throws IOException {
+        var submitted = new AtomicReference<String>();
+        var result = new AtomicReference<>("""
+                {"metadatas":[{"workspace":"github-101","document_id":"doc-a","part":1},
+                              {"workspace":"archive/github-101","document_id":"doc-b","part":1},
+                              {"workspace":"github-101","document_id":"doc-b","part":2},
+                              {"workspace":"github-202","document_id":"doc-b","part":1}]}
+                """);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            if (exchange.getRequestURI().getPath().endsWith("/collections")) {
+                json(exchange, 200, "{\"id\":\"" + OLD + "\"}");
+            } else {
+                submitted.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                json(exchange, 200, result.get());
+            }
+        });
+        server.start();
+        try {
+            URI endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            var settings = new KnowledgeSettings(endpoint, false, 0.51, endpoint,
+                    new KnowledgeSettings.OAuth(false, null, null, null));
+            var store = new ChromaStore(settings, "test-embeddings");
+            assertThatThrownBy(() -> store.requireDocuments("github-101", List.of("doc-a", "doc-b")))
+                    .isInstanceOfSatisfying(ApiProblem.class, error -> {
+                        assertThat(error.status().value()).isEqualTo(409);
+                        assertThat(error.code()).isEqualTo("documentScopeChanged");
+                    });
+            var mapper = new ObjectMapper();
+            var query = mapper.readTree(submitted.get());
+            assertThat(query.path("ids")).isEqualTo(mapper.readTree("[\"doc-a-1\",\"doc-b-1\"]"));
+            assertThat(query.path("where").path("$and").path(0).path("workspace").asText()).isEqualTo("github-101");
+            assertThat(query.path("include")).isEqualTo(mapper.readTree("[\"metadatas\"]"));
+            result.set("""
+                    {"metadatas":[{"workspace":"github-101","document_id":"doc-a","part":1},
+                                  {"workspace":"github-101","document_id":"doc-b","part":1}]}
+                    """);
+            store.requireDocuments("github-101", List.of("doc-a", "doc-b"));
         } finally {
             server.stop(0);
         }

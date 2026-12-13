@@ -7,6 +7,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.concurrent.Semaphore;
 
@@ -29,6 +30,7 @@ final class DocumentLibrary implements ApplicationRunner {
     static final int DOCUMENT_LIMIT = 30;
     private static final int EMBEDDING_BATCH_SIZE = 16;
     private static final int READER_PAGE_SIZE = 12;
+    private static final int MAX_FIND_RESULTS_CACHED = 32;
     private final DocumentParser parser;
     private final ChromaStore store;
     private final EmbeddingModel embeddings;
@@ -37,12 +39,15 @@ final class DocumentLibrary implements ApplicationRunner {
     // Only uploads can add documents. Archive, restore and replace preserve the combined quota.
     private final Semaphore uploads = new Semaphore(1);
     private final Semaphore writes = new Semaphore(1);
+    private final LinkedHashMap<FindKey, FindResult> findCache = new LinkedHashMap<>(16, 0.75f, true);
     private volatile Thread demoIndexer;
     private volatile boolean demoIndexed;
 
     record PassageHit(int part, int page, String section,
                       @JsonInclude(JsonInclude.Include.NON_NULL) TextSearch.Range sectionMatch,
                       @JsonInclude(JsonInclude.Include.NON_NULL) TextSearch.Range textMatch) {}
+    private record FindKey(String location, String documentId, String phraseHash) {}
+    private record FindResult(ChromaStore.IndexedDocument document, List<PassageHit> hits) {}
 
     DocumentLibrary(DocumentParser parser, ChromaStore store, EmbeddingModel embeddings, InferenceGate inference,
                     KnowledgeSettings settings) {
@@ -155,20 +160,45 @@ final class DocumentLibrary implements ApplicationRunner {
 
     List<PassageHit> findInDocument(String workspace, String docId, boolean archived, String phrase) {
         String location = archived ? archiveWorkspace(workspace) : workspace;
-        var criterion = TextSearch.exact(phrase);
-        return inference.lookup(() -> {
-            List<PassageHit> hits = new ArrayList<>();
-            String previousSection = "";
-            for (var passage : content(location, docId).passages()) {
-                var sectionMatch = previousSection.equals(passage.section()) ? null : criterion.firstIn(passage.section());
-                var textMatch = criterion.firstIn(passage.text());
-                if (sectionMatch != null || textMatch != null) {
-                    hits.add(new PassageHit(passage.part(), passage.page(), passage.section(), sectionMatch, textMatch));
-                }
-                previousSection = passage.section();
+        var key = new FindKey(location, docId, ChromaStore.sha256(phrase.getBytes(StandardCharsets.UTF_8)));
+        return inference.lookup(() -> findPassages(key, phrase));
+    }
+
+    private List<PassageHit> findPassages(FindKey key, String phrase) {
+        FindResult cached;
+        synchronized (findCache) {
+            cached = findCache.get(key);
+        }
+        if (cached != null) {
+            // Chroma still decides access. An import's document ID identifies immutable passage text.
+            if (store.documents(key.location(), key.documentId(), 1).contains(cached.document())) {
+                return cached.hits();
             }
-            return hits;
-        });
+            synchronized (findCache) {
+                findCache.remove(key, cached);
+            }
+        }
+
+        var document = content(key.location(), key.documentId());
+        var criterion = TextSearch.exact(phrase);
+        List<PassageHit> hits = new ArrayList<>();
+        String previousSection = "";
+        for (var passage : document.passages()) {
+            var sectionMatch = previousSection.equals(passage.section()) ? null : criterion.firstIn(passage.section());
+            var textMatch = criterion.firstIn(passage.text());
+            if (sectionMatch != null || textMatch != null) {
+                hits.add(new PassageHit(passage.part(), passage.page(), passage.section(), sectionMatch, textMatch));
+            }
+            previousSection = passage.section();
+        }
+        var result = new FindResult(document.document(), List.copyOf(hits));
+        synchronized (findCache) {
+            findCache.put(key, result);
+            if (findCache.size() > MAX_FIND_RESULTS_CACHED) {
+                findCache.pollFirstEntry();
+            }
+        }
+        return result.hits();
     }
 
     ChromaStore.IndexedDocument add(String workspace, String originalName, byte[] bytes) {
@@ -337,6 +367,11 @@ final class DocumentLibrary implements ApplicationRunner {
                 }
             }
             store.delete(location, docId);
+            String archive = archiveWorkspace(workspace);
+            synchronized (findCache) {
+                findCache.keySet().removeIf(key -> key.documentId().equals(docId)
+                        && (key.location().equals(workspace) || key.location().equals(archive)));
+            }
         } finally {
             writes.release();
         }
