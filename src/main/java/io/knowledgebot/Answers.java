@@ -60,6 +60,7 @@ final class Answers {
             回答 question 中的最新问题。当前问题明确指定的对象优先。所有事实要有 sources 依据。
             """;
     private final ChromaStore store;
+    private final DocumentCodeIndex codeIndex;
     private final QueryEmbeddings embeddings;
     private final OllamaChatModel chat;
     private final InferenceGate inference;
@@ -83,9 +84,10 @@ final class Answers {
                                @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> previousQuestions,
                                List<PromptSource> sources) {}
 
-    Answers(ChromaStore store, QueryEmbeddings embeddings, OllamaChatModel chat, InferenceGate inference, ObjectMapper json,
-            KnowledgeSettings settings) {
+    Answers(ChromaStore store, DocumentCodeIndex codeIndex, QueryEmbeddings embeddings, OllamaChatModel chat,
+            InferenceGate inference, ObjectMapper json, KnowledgeSettings settings) {
         this.store = store;
+        this.codeIndex = codeIndex;
         this.embeddings = embeddings;
         this.chat = chat;
         this.inference = inference;
@@ -185,8 +187,11 @@ final class Answers {
     private Mono<Retrieval> retrieve(String workspace, QuestionContext context, List<String> documentIds, Mode mode) {
         String question = context.retrievalText();
         var requestedCodes = context.requiredCodes();
+        if (mode == Mode.SEARCH && requestedCodes.contains(context.question().toLowerCase(Locale.ROOT))) {
+            return lookupStableIndex(workspace, () -> searchCode(workspace, documentIds, context.question(), requestedCodes));
+        }
         // The permit covers Chroma operations. Waiting for Ollama uses neither a permit nor a worker thread.
-        var semantic = embeddings.embedIfNeeded(workspace, question,
+        return embeddings.embedIfNeeded(workspace, question,
                         () -> inference.lookup(() -> store.hasDocuments(workspace, documentIds)))
                 .subscribeOn(Schedulers.boundedElastic())
                 .flatMap(vector -> lookupStableIndex(workspace,
@@ -201,14 +206,16 @@ final class Answers {
                     String fallback = busy == null ? "embeddingUnavailable" : "embeddingBusy";
                     return lookupStableIndex(workspace, () -> fallbackForCodes(workspace, documentIds, requestedCodes, fallback));
                 });
-        if (mode == Mode.SEARCH && requestedCodes.contains(context.question().toLowerCase(Locale.ROOT))) {
-            var criterion = TextSearch.exact(context.question());
-            return lookup(() -> exactSources(store.findText(workspace, documentIds, criterion.storagePattern(), MAX_SOURCES), criterion))
-                    .filter(hits -> !hits.isEmpty())
-                    .map(hits -> new Retrieval(hits, Set.of()))
-                    .switchIfEmpty(semantic);
+    }
+
+    private Retrieval searchCode(String workspace, List<String> documentIds, String phrase, Set<String> codes) {
+        var criterion = TextSearch.exact(phrase);
+        var text = exactSources(store.findText(workspace, documentIds, criterion.storagePattern(), MAX_SOURCES), criterion);
+        if (!text.isEmpty()) {
+            return new Retrieval(text, Set.of());
         }
-        return semantic;
+        var labeled = codeIndex.find(workspace, documentIds, codes, MAX_SOURCES);
+        return new Retrieval(numbered(labeled), labeled.isEmpty() ? codes : Set.of());
     }
 
     private Retrieval vectorMatches(String workspace, String question, List<String> documentIds,
@@ -256,18 +263,20 @@ final class Answers {
         boolean multipleCodes = missing.size() > 1;
         var originals = store.findText(workspace, documentIds, TextSearch.anyCode(missing), EXACT_CANDIDATES);
         coverCodes(originals, missing, chosen);
-        if (!multipleCodes || originals.size() < EXACT_CANDIDATES) {
-            return;
+        if (multipleCodes && originals.size() >= EXACT_CANDIDATES) {
+            // A common identifier can fill the shared result window before a rarer one appears.
+            for (String code : missing.stream().limit(MAX_SOURCES).toList()) {
+                if (chosen.size() == MAX_SOURCES) {
+                    return;
+                }
+                if (missing.contains(code)) {
+                    var focused = store.findText(workspace, documentIds, TextSearch.anyCode(List.of(code)), MAX_SOURCES);
+                    coverCodes(focused, missing, chosen);
+                }
+            }
         }
-        // A common identifier can fill the shared result window before a rarer one appears.
-        for (String code : missing.stream().limit(MAX_SOURCES).toList()) {
-            if (chosen.size() == MAX_SOURCES) {
-                return;
-            }
-            if (missing.contains(code)) {
-                var focused = store.findText(workspace, documentIds, TextSearch.anyCode(List.of(code)), MAX_SOURCES);
-                coverCodes(focused, missing, chosen);
-            }
+        if (!missing.isEmpty() && chosen.size() < MAX_SOURCES) {
+            coverCodes(codeIndex.find(workspace, documentIds, missing, MAX_SOURCES - chosen.size()), missing, chosen);
         }
     }
 
@@ -276,7 +285,7 @@ final class Answers {
             if (missing.isEmpty() || chosen.size() == MAX_SOURCES) {
                 return;
             }
-            if (missing.removeAll(TextSearch.explicitCodes(match.title() + "\n" + match.section() + "\n" + match.text()))) {
+            if (missing.removeAll(TextSearch.passageCodes(match.title(), match.section(), match.text()))) {
                 chosen.add(match);
             }
         }
@@ -447,7 +456,8 @@ final class Answers {
                     sourceCodes(source).stream().anyMatch(requestedCodes::contains)).toList());
         }
         if (!supportedCodes.containsAll(TextSearch.explicitCodes(answer))
-                || NumericEvidence.conflicts(answer, supportingSources.stream().map(Source::excerpt).toList())) {
+                || NumericEvidence.conflicts(answer, supportingSources.stream().map(Source::excerpt).toList())
+                || CodeEvidence.conflicts(answer, requestedCodes, supportingSources)) {
             return originalExcerpts(supportingSources);
         }
         StringBuilder rendered = new StringBuilder(answer);
@@ -456,7 +466,7 @@ final class Answers {
     }
 
     private Set<String> sourceCodes(Source source) {
-        return TextSearch.explicitCodes(source.title() + "\n" + source.section() + "\n" + source.excerpt());
+        return TextSearch.passageCodes(source.title(), source.section(), source.excerpt());
     }
 
     private Flux<ServerSentEvent<Object>> originalExcerpts(List<Source> supportingSources) {
@@ -464,12 +474,20 @@ final class Answers {
     }
 
     private Flux<ServerSentEvent<Object>> originalExcerpts(List<Source> supportingSources, String fallback) {
-        String excerpts = supportingSources.stream().map(source -> source.excerpt() + "[" + source.number() + "]")
+        String excerpts = supportingSources.stream().map(source -> excerptWithLabel(source) + "[" + source.number() + "]")
                 .collect(Collectors.joining("\n\n"));
         Set<Integer> cited = supportingSources.stream().map(Source::number).collect(Collectors.toCollection(LinkedHashSet::new));
         var completion = fallback == null ? done("excerpt", cited)
                 : event("done", Map.of("outcome", "excerpt", "cited", cited, "fallback", fallback));
         return Flux.just(event("replace", Map.of("text", excerpts)), completion);
+    }
+
+    private String excerptWithLabel(Source source) {
+        if (TextSearch.explicitCodes(source.excerpt()).containsAll(sourceCodes(source))) {
+            return source.excerpt();
+        }
+        String label = source.section().isBlank() ? source.title() : source.title() + " · " + source.section();
+        return label + "\n" + source.excerpt();
     }
 
     private JsonNode parseAnswer(String draft) {

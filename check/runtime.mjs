@@ -22,6 +22,7 @@ const chatModel = 'runtime-chat:1';
 let online = false;
 let chats = 0;
 let generated = '';
+let generatedCitations = [1];
 
 function json(response, status, body) {
     response.writeHead(status, { 'Content-Type': 'application/json' });
@@ -53,7 +54,7 @@ const ollama = createServer(async (request, response) => {
             chats++;
             response.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
             response.end(JSON.stringify({ model: chatModel, created_at: new Date().toISOString(),
-                message: { role: 'assistant', content: JSON.stringify({ answer: generated, citations: [1] }) },
+                message: { role: 'assistant', content: JSON.stringify({ answer: generated, citations: generatedCitations }) },
                 done: true, done_reason: 'stop' }) + '\n');
             return;
         }
@@ -154,6 +155,24 @@ try {
     assert.equal(chats, 2);
     console.log('The HTTP model payload keeps configured options and checks both generated thresholds.');
 
+    const incidentManual = documents.find(document => document.title === '生产故障分级.md');
+    assert.ok(incidentManual);
+    const comparison = { documentId: incidentManual.id, question: 'P1 和 P2 各需要多久确认？' };
+    generatedCitations = [1, 2];
+    generated = 'P1 在 30 分钟内确认。P2 在 10 分钟内确认。';
+    const swapped = await ask(comparison);
+    assert.equal(swapped.at(-1).data.outcome, 'excerpt');
+    const originals = swapped.find(event => event.name === 'replace').data.text;
+    assert.match(originals, /P1 告警发出后.*10 分钟内确认/);
+    assert.match(originals, /P2，30 分钟内确认/);
+    generated = '两个确认时限分别是 30 分钟和 10 分钟。';
+    assert.equal((await ask(comparison)).at(-1).data.outcome, 'excerpt');
+    generated = 'P1 在 10 分钟内确认。P2 在 30 分钟内确认。';
+    const actualDeadlines = await ask(comparison);
+    assert.equal(actualDeadlines.at(-1).data.outcome, 'answered');
+    assert.equal(chats, 5);
+    console.log('Identifier-specific checks reject swapped or unassigned deadlines and keep the independently supported equal duration.');
+
     online = false;
     const exact = await ask({ question: '2%', mode: 'exact' });
     assert.equal(exact.at(-1).data.outcome, 'matched');
@@ -169,7 +188,7 @@ try {
     });
     assert.equal(within.status, 200);
     assert.deepEqual(await within.json(), [{ part: 2, page: 0, section: '回滚后的验证', sectionMatch: { start: 0, end: 6 } }]);
-    assert.equal(chats, 2);
+    assert.equal(chats, 5);
     console.log('Exact search, heading lookup, outline and passage reads work after losing the model again.');
 } catch (error) {
     if (logs.length) console.error(logs.join('\n'));

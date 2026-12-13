@@ -47,6 +47,8 @@ final class ChromaStore {
     record LocatedDocument(String workspace, IndexedDocument document) {}
     record DocumentContent(IndexedDocument document, List<DocumentParser.Passage> passages) {}
     record PassagePosition(int part, int page, String section) {}
+    record PassageKey(String documentId, int part) {}
+    record LabeledPassage(PassageKey key, String title, String section) {}
     record Match(String documentId, String title, String section, int page, int part, String text, double distance) {}
     record TextPage(List<Match> matches, boolean hasMore) {}
 
@@ -178,6 +180,33 @@ final class ChromaStore {
         return readText(workspace, documentIds, exactPattern, 0, limit, false).matches();
     }
 
+    List<LabeledPassage> labels(String workspace) {
+        JsonNode rows = postToCollection("/get", Map.of("where", scope(workspace, null), "include", List.of("metadatas"),
+                "limit", DocumentLibrary.DOCUMENT_LIMIT * DocumentParser.MAX_CHUNKS));
+        List<LabeledPassage> labels = new ArrayList<>();
+        for (JsonNode row : rows.path("metadatas")) {
+            int part = row.path("part").asInt();
+            if (part >= 1 && part <= DocumentParser.MAX_CHUNKS && matchesSelection(row, workspace, List.of())) {
+                labels.add(new LabeledPassage(new PassageKey(row.path("document_id").asText(), part),
+                        row.path("title").asText(""), row.path("section").asText("")));
+            }
+        }
+        labels.sort(Comparator.comparing((LabeledPassage label) -> label.key().documentId())
+                .thenComparingInt(label -> label.key().part()));
+        return labels;
+    }
+
+    List<Match> passages(String workspace, List<String> documentIds, List<PassageKey> keys) {
+        var ids = keys.stream().map(key -> passageId(key.documentId(), key.part())).toList();
+        JsonNode rows = postToCollection("/get", Map.of("ids", ids, "where", searchScope(workspace, documentIds),
+                "include", List.of("metadatas", "documents")));
+        Map<PassageKey, Match> byKey = new HashMap<>();
+        for (var match : textMatches(rows, workspace, documentIds, ids.size())) {
+            byKey.put(new PassageKey(match.documentId(), match.part()), match);
+        }
+        return keys.stream().filter(byKey::containsKey).map(byKey::get).toList();
+    }
+
     TextPage findTextPage(String workspace, List<String> documentIds, String exactPattern, int offset, int limit) {
         return readText(workspace, documentIds, exactPattern, offset, limit, true);
     }
@@ -187,6 +216,11 @@ final class ChromaStore {
         JsonNode rows = postToCollection("/get", Map.of("where", searchScope(workspace, documentIds),
                 "where_document", Map.of("$regex", exactPattern), "offset", offset,
                 "limit", lookAhead ? limit + 1 : limit, "include", List.of("metadatas", "documents")));
+        return new TextPage(textMatches(rows, workspace, documentIds, limit),
+                lookAhead && rows.path("metadatas").size() > limit);
+    }
+
+    private List<Match> textMatches(JsonNode rows, String workspace, List<String> documentIds, int limit) {
         JsonNode metadata = rows.path("metadatas");
         JsonNode texts = rows.path("documents");
         List<Match> matches = new ArrayList<>();
@@ -197,7 +231,7 @@ final class ChromaStore {
                 matches.add(match(row, text, Double.NaN));
             }
         }
-        return new TextPage(List.copyOf(matches), lookAhead && metadata.size() > limit);
+        return List.copyOf(matches);
     }
 
     void delete(String workspace, String docId) {

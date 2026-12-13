@@ -16,6 +16,7 @@ record TextSearch(String storagePattern, Pattern previewPattern) {
             + "[a-z]+(?:[-_][a-z]+)*[-_]?\\d[a-z0-9]*(?:[._-][a-z0-9]+)*" + JAVA_END,
             Pattern.CASE_INSENSITIVE);
     private static final Pattern EXPLICIT_CODE = Pattern.compile("p\\d+|v\\d+\\.[a-z0-9._-]+|.*[-_]\\d.*");
+    private static final Pattern DOCUMENT_EXTENSION = Pattern.compile("\\.(?:md|txt|docx|pdf)$", Pattern.CASE_INSENSITIVE);
     private static final String REGEX_META = "\\.^$|?*+()[]{}";
 
     record Range(int start, int end) {}
@@ -36,6 +37,18 @@ record TextSearch(String storagePattern, Pattern previewPattern) {
     static Set<String> explicitCodes(String text) {
         var codes = identifiers(text);
         codes.removeIf(code -> !EXPLICIT_CODE.matcher(code).matches());
+        return codes;
+    }
+
+    static Set<String> titleCodes(String title) {
+        var codes = explicitCodes(title);
+        codes.addAll(explicitCodes(DOCUMENT_EXTENSION.matcher(title).replaceFirst("")));
+        return codes;
+    }
+
+    static Set<String> passageCodes(String title, String section, String text) {
+        var codes = explicitCodes(section + "\n" + text);
+        codes.addAll(titleCodes(title));
         return codes;
     }
 

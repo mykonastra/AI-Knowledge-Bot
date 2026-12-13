@@ -59,8 +59,17 @@ final class NumericEvidence {
     }
 
     private static Stream<String> readTimeQuantities(Pattern pattern, String text) {
-        return pattern.matcher(text).results()
-                .map(match -> match.group(1) + match.group(2).replace("秒钟", "秒"));
+        return pattern.matcher(text).results().map(NumericEvidence::timeQuantity);
+    }
+
+    private static String timeQuantity(MatchResult match) {
+        return match.group(1) + match.group(2).replace("秒钟", "秒");
+    }
+
+    private static Stream<String> nonRecurringQuantities(String text) {
+        var recurring = RECURRING_INTERVAL.matcher(text).results().map(match -> match.start(1)).collect(Collectors.toSet());
+        return TIME_QUANTITY.matcher(text).results()
+                .filter(match -> !recurring.contains(match.start(1))).map(NumericEvidence::timeQuantity);
     }
 
     private static Stream<RateThreshold> rateThresholds(String text) {
@@ -89,6 +98,7 @@ final class NumericEvidence {
 
     private static String normalize(String text) {
         String normalized = Normalizer.normalize(text, Normalizer.Form.NFKC);
+        normalized = TextSearch.keepContextCodes(normalized, Set.of());
         normalized = GROUPING_COMMA.matcher(normalized).replaceAll("");
         normalized = NUMERIC_SEPARATOR.matcher(normalized).replaceAll("$1");
         return RATE_SPACE.matcher(normalized).replaceAll("$1");
@@ -99,10 +109,18 @@ final class NumericEvidence {
     }
 
     private static boolean dropsRecurringInterval(String draft, List<String> sources) {
-        Set<String> unqualified = timeQuantities(draft).collect(Collectors.toSet());
-        readTimeQuantities(RECURRING_INTERVAL, draft).forEach(unqualified::remove);
-        return !unqualified.isEmpty() && sources.stream().flatMap(source -> readTimeQuantities(RECURRING_INTERVAL, source))
-                .anyMatch(unqualified::contains);
+        Set<String> recurring = sources.stream().flatMap(source -> readTimeQuantities(RECURRING_INTERVAL, source))
+                .collect(Collectors.toSet());
+        if (recurring.isEmpty()) {
+            return false;
+        }
+        Set<String> unqualified = nonRecurringQuantities(draft).filter(recurring::contains).collect(Collectors.toSet());
+        if (unqualified.isEmpty()) {
+            return false;
+        }
+        // The same duration can be documented as both a recurring interval and a one-time deadline.
+        sources.stream().flatMap(NumericEvidence::nonRecurringQuantities).forEach(unqualified::remove);
+        return !unqualified.isEmpty();
     }
 
     private static boolean reversesRelativeTiming(String draft, List<String> sources) {

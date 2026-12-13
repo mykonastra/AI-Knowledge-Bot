@@ -42,7 +42,8 @@ class AnswersTest {
     private final EmbeddingModel embeddings = mock(EmbeddingModel.class);
     private final OllamaChatModel chat = mock(OllamaChatModel.class);
     private final InferenceGate inference = new InferenceGate();
-    private final Answers answers = new Answers(store, new QueryEmbeddings(embeddings, inference), chat, inference, new ObjectMapper(),
+    private final Answers answers = new Answers(store, new DocumentCodeIndex(store), new QueryEmbeddings(embeddings, inference),
+            chat, inference, new ObjectMapper(),
             new KnowledgeSettings(URI.create("http://localhost:8000"), true, 0.51,
                     URI.create("http://localhost:8080"), new KnowledgeSettings.OAuth(false, null, null, null)));
 
@@ -164,18 +165,35 @@ class AnswersTest {
     }
 
     @Test
-    void aCodeWithoutAnExactBodyMatchCanStillMatchTheSectionNameSemantically() {
+    void aCodeInTheHeadingCanBeReadDirectlyWithoutEitherModel() {
         var documents = List.of("manual");
-        when(store.hasDocuments("github-101", documents)).thenReturn(true);
-        when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
-        when(store.query(eq("github-101"), eq(documents), any(float[].class), eq(8))).thenReturn(List.of(
-                new ChromaStore.Match("manual", "手册", "P1 故障", 0, 1, "十分钟内确认。", 0.25)));
+        var key = new ChromaStore.PassageKey("manual", 1);
+        when(store.labels("github-101")).thenReturn(List.of(new ChromaStore.LabeledPassage(key, "手册", "P1 故障")));
+        when(store.passages("github-101", documents, List.of(key))).thenReturn(List.of(
+                new ChromaStore.Match("manual", "手册", "P1 故障", 0, 1, "十分钟内确认。", Double.NaN)));
 
-        var result = events("p1", documents, Mode.SEARCH);
+        var result = inference.run(() -> events("p1", documents, Mode.SEARCH));
 
         assertThat(result.get(1).data().toString()).contains("P1 故障", "十分钟内确认");
         assertThat(result.getLast().data().toString()).contains("outcome=matched");
-        verify(embeddings).embed(anyString());
+        verifyNoInteractions(embeddings, chat);
+    }
+
+    @Test
+    void modelOutageCanReturnAnExcerptForACodeAppearingOnlyInTheFilename() {
+        var documents = List.of("manual");
+        var key = new ChromaStore.PassageKey("manual", 1);
+        when(store.hasDocuments("github-101", documents)).thenReturn(true);
+        when(embeddings.embed(anyString())).thenThrow(new IllegalStateException("provider unavailable"));
+        when(store.labels("github-101")).thenReturn(List.of(new ChromaStore.LabeledPassage(key, "OPS-286.txt", "")));
+        when(store.passages("github-101", documents, List.of(key))).thenReturn(List.of(
+                new ChromaStore.Match("manual", "OPS-286.txt", "", 0, 1, "记录巡查结果。", Double.NaN)));
+
+        var result = events("OPS-286 需要记录什么？", documents, Mode.ANSWER);
+
+        assertThat(result.get(2).data().toString()).contains("OPS-286.txt", "记录巡查结果。");
+        assertThat(result.getLast().data().toString()).contains("outcome=excerpt", "fallback=embeddingUnavailable");
+        verifyNoInteractions(chat);
     }
 
     @Test
@@ -540,6 +558,74 @@ class AnswersTest {
         var events = events();
         assertThat(events.get(events.size() - 2).data().toString()).contains("17:30").doesNotContain("19:30");
         assertThat(events.getLast().data().toString()).contains("outcome=excerpt");
+    }
+
+    @Test
+    void anIdentifierSupportedByAHeadingIsNotAnUnsubstantiatedQuantity() {
+        var scope = List.of("manual");
+        when(store.hasDocuments("github-101", scope)).thenReturn(true);
+        when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
+        when(store.query(eq("github-101"), eq(scope), any(float[].class), eq(8))).thenReturn(List.of(
+                new ChromaStore.Match("manual", "手册.md", "OPS-281 复核", 0, 1, "在 12 分钟内完成复核。", 0.25)));
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"OPS-281 在 12 分钟内完成复核。\",\"citations\":[1]}")));
+
+        var result = events("OPS-281 多久要完成复核？", scope, Mode.ANSWER);
+
+        assertThat(result.getLast().data().toString()).contains("outcome=answered");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"P1 在 20 分钟内确认；P2 在 10 分钟内确认。", "两个确认时限分别是 20 分钟和 10 分钟。"})
+    void swappedOrUnassignedDeadlinesFallBackEvenIfBothNumbersAreCited(String answer) {
+        var scope = List.of("manual");
+        when(store.hasDocuments("github-101", scope)).thenReturn(true);
+        when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
+        when(store.query(eq("github-101"), eq(scope), any(float[].class), eq(8))).thenReturn(List.of(
+                new ChromaStore.Match("manual", "值班手册.md", "P1 响应", 0, 1, "P1 在 10 分钟内确认。", 0.25),
+                new ChromaStore.Match("manual", "值班手册.md", "P2 响应", 0, 2, "P2 在 20 分钟内确认。", 0.25)));
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"" + answer + "\",\"citations\":[1,2]}")));
+
+        var result = events("P1 和 P2 各多久确认？", scope, Mode.ANSWER);
+
+        assertThat(result.getLast().data().toString()).contains("outcome=excerpt");
+        assertThat(result.get(result.size() - 2).data().toString())
+                .contains("P1 在 10 分钟内确认。", "P2 在 20 分钟内确认。");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"P1 在 10 分钟内确认，P2 在 20 分钟内确认。", "P1 在 10 分钟内确认。P2 在 20 分钟内确认。"})
+    void correctlyAttributedDeadlinesInOnePassagePassVerification(String answer) {
+        var scope = List.of("manual");
+        when(store.hasDocuments("github-101", scope)).thenReturn(true);
+        when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
+        when(store.query(eq("github-101"), eq(scope), any(float[].class), eq(8))).thenReturn(List.of(
+                new ChromaStore.Match("manual", "值班手册.md", "故障时限", 0, 1,
+                        "严重事件记为 P1，10 分钟内确认；一般事件记为 P2，20 分钟内确认。", 0.25)));
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"" + answer + "\",\"citations\":[1]}")));
+
+        var result = events("P1 和 P2 各多久确认？", scope, Mode.ANSWER);
+
+        assertThat(result.getLast().data().toString()).contains("outcome=answered");
+    }
+
+    @Test
+    void aSyncIntervalAndADifferentCodesDeadlineCanHaveTheSameDuration() {
+        var scope = List.of("manual");
+        when(store.hasDocuments("github-101", scope)).thenReturn(true);
+        when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
+        when(store.query(eq("github-101"), eq(scope), any(float[].class), eq(8))).thenReturn(List.of(
+                new ChromaStore.Match("manual", "值班手册.md", "P1 响应", 0, 1,
+                        "P1 在 10 分钟内确认。每 30 分钟同步。", 0.25),
+                new ChromaStore.Match("manual", "值班手册.md", "P2 响应", 0, 2, "P2 在 30 分钟内确认。", 0.25)));
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"P1 在 10 分钟内确认。P2 在 30 分钟内确认。\",\"citations\":[1,2]}")));
+
+        var result = events("P1 和 P2 各多久确认？", scope, Mode.ANSWER);
+
+        assertThat(result.getLast().data().toString()).contains("outcome=answered");
     }
 
     @Test
