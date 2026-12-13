@@ -80,6 +80,8 @@ final class KnowledgeController {
     record Session(boolean demoEnabled, boolean githubLogin, boolean privateAccess, String username, String accountId, String model,
                    String csrfHeader, String csrfToken) {}
 
+    record DocumentSearch(@NotBlank @Size(max = 500) String phrase) {}
+
     record Question(@NotBlank @Size(max = 500) String question,
                     @Pattern(regexp = DOCUMENT_ID) String documentId,
                     @Size(max = DocumentLibrary.DOCUMENT_LIMIT) List<@NotNull @Pattern(regexp = DOCUMENT_ID) String> documentIds,
@@ -133,6 +135,18 @@ final class KnowledgeController {
         return part == null ? library.content(workspace, id) : library.contentPage(workspace, id, part);
     }
 
+    @GetMapping(DOCUMENT_PATH + "/{id}/outline")
+    List<ChromaStore.PassagePosition> outline(@PathVariable String scope, @PathVariable @Pattern(regexp = DOCUMENT_ID) String id,
+                                            Authentication authentication) {
+        return library.outline(access.workspace(scope, authentication), id, false);
+    }
+
+    @PostMapping(path = DOCUMENT_PATH + "/{id}/find", consumes = MediaType.APPLICATION_JSON_VALUE)
+    List<DocumentLibrary.PassageHit> find(@PathVariable String scope, @PathVariable @Pattern(regexp = DOCUMENT_ID) String id,
+                                       @Valid @RequestBody DocumentSearch query, Authentication authentication) {
+        return library.findInDocument(access.workspace(scope, authentication), id, false, query.phrase().strip());
+    }
+
     @GetMapping(PRIVATE_DOCUMENT_PATH + "/archived")
     List<ChromaStore.IndexedDocument> archived(Authentication authentication) {
         return library.archived(access.workspace("private", authentication));
@@ -143,6 +157,18 @@ final class KnowledgeController {
                                                @RequestParam(required = false) @Min(1) @Max(DocumentParser.MAX_CHUNKS) Integer part,
                                                Authentication authentication) {
         return library.archivedContent(access.workspace("private", authentication), id, part);
+    }
+
+    @GetMapping(PRIVATE_DOCUMENT_PATH + "/archived/{id}/outline")
+    List<ChromaStore.PassagePosition> archivedOutline(@PathVariable @Pattern(regexp = DOCUMENT_ID) String id,
+                                                     Authentication authentication) {
+        return library.outline(access.workspace("private", authentication), id, true);
+    }
+
+    @PostMapping(path = PRIVATE_DOCUMENT_PATH + "/archived/{id}/find", consumes = MediaType.APPLICATION_JSON_VALUE)
+    List<DocumentLibrary.PassageHit> findArchived(@PathVariable @Pattern(regexp = DOCUMENT_ID) String id,
+                                                @Valid @RequestBody DocumentSearch query, Authentication authentication) {
+        return library.findInDocument(access.workspace("private", authentication), id, true, query.phrase().strip());
     }
 
     @PostMapping(path = PRIVATE_DOCUMENT_PATH, consumes = MediaType.MULTIPART_FORM_DATA_VALUE)

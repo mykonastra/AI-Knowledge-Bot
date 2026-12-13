@@ -17,7 +17,9 @@ const ui = {
     readerTitle: byId('reader-title'), readerStatus: byId('reader-status'), readerParts: byId('reader-parts'),
     readerNav: byId('reader-nav'), readerPrevious: byId('reader-previous'), readerNext: byId('reader-next'),
     readerJump: byId('reader-jump'), readerJumpPart: byId('reader-jump-part'),
-    readerJumpButton: byId('reader-jump-button'), readerRetry: byId('reader-retry'), readerReplace: byId('reader-replace')
+    readerJumpButton: byId('reader-jump-button'), readerRetry: byId('reader-retry'), readerReplace: byId('reader-replace'),
+    readerTools: byId('reader-tools'), readerFind: byId('reader-find'), readerPhrase: byId('reader-phrase'),
+    readerOutline: byId('reader-outline'), readerToolsStatus: byId('reader-tools-status'), readerPositions: byId('reader-positions')
 };
 const state = {
     session: null, scope: null, documentIds: new Set(), documents: [], turns: [], active: null,
@@ -469,7 +471,7 @@ async function followPassageLink(link, listing) {
     }
     await listing;
     if (state.scope !== link.scope || !visibleScope() || location.hash !== link.hash) return;
-    await openReader(link.id, '文档片段', link.part, byId('evidence-title'), { resolveArchive: link.scope === 'private' });
+    await openReader(link.id, '文档片段', link.part, byId('evidence-title'));
 }
 
 async function start() {
@@ -749,14 +751,18 @@ function setEvidence(turn, requestedNumber, focus = false) {
 function sourceExcerpt(source) {
     const { excerpt, match } = source;
     const paragraph = create('p', 'source-excerpt');
-    if (match && Number.isInteger(match.start) && Number.isInteger(match.end)
-        && match.start >= 0 && match.start < match.end && match.end <= excerpt.length) {
-        paragraph.append(excerpt.slice(0, match.start), create('mark', 'phrase-match', excerpt.slice(match.start, match.end)),
-            excerpt.slice(match.end));
-    } else {
-        paragraph.textContent = excerpt;
-    }
+    markText(paragraph, excerpt, match);
     return paragraph;
+}
+
+function markText(node, text, match) {
+    if (match && Number.isInteger(match.start) && Number.isInteger(match.end)
+        && match.start >= 0 && match.start < match.end && match.end <= text.length) {
+        node.replaceChildren(text.slice(0, match.start), create('mark', 'phrase-match', text.slice(match.start, match.end)),
+            text.slice(match.end));
+    } else {
+        node.textContent = text;
+    }
 }
 
 function passageLocation(passage) {
@@ -768,6 +774,7 @@ function closeReader(restoreFocus = false) {
     const reader = state.reader;
     if (!reader) return;
     reader.controller?.abort();
+    reader.navigationController?.abort();
     state.reader = null;
     ui.reader.hidden = true;
     ui.readerParts.replaceChildren();
@@ -778,13 +785,19 @@ function closeReader(restoreFocus = false) {
     }
 }
 
-function openReader(id, title, part, origin, { source = null, archived = false, resolveArchive = false } = {}) {
+function openReader(id, title, part, origin, { source = null, archived = false } = {}) {
     closeReader();
     const reader = {
-        id, origin, archived, resolveArchive, highlight: source?.match ? source : null, controller: null,
-        previous: null, next: null, chunks: 0, summary: '', retry: null, document: null
+        id, origin, scope: state.scope, archived, highlight: source?.match ? source : null, controller: null,
+        previous: null, next: null, chunks: 0, summary: '', retry: null, document: null,
+        outline: null, navigationController: null
     };
     state.reader = reader;
+    ui.readerTools.open = false;
+    ui.readerPhrase.value = '';
+    ui.readerOutline.hidden = true;
+    ui.readerToolsStatus.textContent = '';
+    ui.readerPositions.replaceChildren();
     ui.references.hidden = true;
     ui.reader.hidden = false;
     ui.readerTitle.textContent = title;
@@ -804,6 +817,7 @@ function updateReaderControls(reader) {
     ui.readerJumpButton.disabled = busy;
     ui.readerRetry.hidden = reader.retry === null;
     ui.readerRetry.disabled = busy;
+    ui.readerTools.hidden = !reader.document;
     updateReplacementControl(reader);
 }
 
@@ -830,6 +844,37 @@ function focusReaderPart(part) {
     return true;
 }
 
+async function readFromReader(reader, path, options) {
+    const read = archived => {
+        const collection = archived ? 'documents/archived' : 'documents';
+        return requests(`/api/workspaces/${reader.scope}/${collection}/${reader.id}/${path}`, options);
+    };
+    let archived = reader.archived;
+    let response;
+    try {
+        response = await read(archived);
+    } catch (error) {
+        if (error.status !== 404 || reader.scope !== 'private' || state.reader !== reader || options.signal.aborted) throw error;
+        archived = !archived;
+        response = await read(archived);
+    }
+    return { data: await response.json(), archived };
+}
+
+function clearReaderContent(reader) {
+    reader.previous = null;
+    reader.next = null;
+    reader.chunks = 0;
+    reader.document = null;
+    reader.highlight = null;
+    reader.outline = null;
+    reader.navigationController?.abort();
+    reader.navigationController = null;
+    ui.readerTools.open = false;
+    ui.readerPositions.replaceChildren();
+    ui.readerParts.replaceChildren();
+}
+
 async function loadReaderPage(reader, part, locate = false) {
     if (state.reader !== reader || reader.controller) return;
     reader.retry = null;
@@ -837,27 +882,15 @@ async function loadReaderPage(reader, part, locate = false) {
         ui.readerJumpPart.value = part;
         ui.readerStatus.textContent = reader.summary;
         updateReaderControls(reader);
-        return;
+        return true;
     }
     const controller = new AbortController();
     reader.controller = controller;
     updateReaderControls(reader);
     ui.readerStatus.textContent = '正在读取文档片段…';
     try {
-        const readPart = archived => {
-            const collection = archived ? 'documents/archived' : 'documents';
-            return requests(endpoint(`${collection}/${reader.id}/content?part=${part}`), { signal: controller.signal });
-        };
-        let archived = reader.archived;
-        let response;
-        try {
-            response = await readPart(archived);
-        } catch (error) {
-            if (error.status !== 404 || !reader.resolveArchive || state.reader !== reader) throw error;
-            archived = !archived;
-            response = await readPart(archived);
-        }
-        const { document: loaded, passages } = await response.json();
+        const { data: { document: loaded, passages }, archived } = await readFromReader(reader,
+            `content?part=${part}`, { signal: controller.signal });
         if (state.reader !== reader || reader.controller !== controller) return;
         reader.archived = archived;
         reader.document = loaded;
@@ -883,7 +916,7 @@ async function loadReaderPage(reader, part, locate = false) {
             card.open = passage.part === (locate ? part : first);
             const hasHighlight = reader.highlight?.part === passage.part && reader.highlight.excerpt === passage.text;
             const link = create('a', 'button small outline passage-link', '打开片段链接');
-            link.href = passageLink(state.scope, loaded.id, passage.part);
+            link.href = passageLink(reader.scope, loaded.id, passage.part);
             link.target = '_blank';
             link.rel = 'noopener';
             card.append(summary, sourceExcerpt({ excerpt: passage.text, match: hasHighlight ? reader.highlight.match : null }), link);
@@ -892,16 +925,10 @@ async function loadReaderPage(reader, part, locate = false) {
         byId('evidence').scrollTop = 0;
         ui.readerParts.replaceChildren(cards);
         if (locate) focusReaderPart(part);
+        return true;
     } catch (error) {
         if (state.reader === reader && reader.controller === controller) {
-            if ([401, 403, 404].includes(error.status)) {
-                reader.previous = null;
-                reader.next = null;
-                reader.chunks = 0;
-                reader.document = null;
-                reader.highlight = null;
-                ui.readerParts.replaceChildren();
-            }
+            if ([401, 403, 404].includes(error.status)) clearReaderContent(reader);
             if (retryableRequest(error.status)) reader.retry = { part, locate };
             ui.readerStatus.textContent = error.status ? error.message : '暂时无法读取文档，请稍后重试。';
         }
@@ -910,6 +937,82 @@ async function loadReaderPage(reader, part, locate = false) {
             reader.controller = null;
             updateReaderControls(reader);
         }
+    }
+}
+
+function readerPositionRow(reader, entry) {
+    const row = create('li');
+    const button = create('button', 'button small');
+    button.type = 'button';
+    button.dataset.part = entry.part;
+    const title = create('span');
+    const label = entry.page > 0 ? `第 ${entry.page} 页` : entry.section || '正文';
+    markText(title, label, entry.sectionMatch);
+    button.append(title, create('small', null, `片段 ${entry.part}`));
+    button.addEventListener('click', async () => {
+        const located = await loadReaderPage(reader, entry.part, true);
+        if (!located || state.reader !== reader) return;
+        reader.highlight = null;
+        for (const card of ui.readerParts.children) {
+            const selected = Number(card.dataset.part) === entry.part;
+            const heading = card.querySelector('.source-title');
+            const excerpt = card.querySelector('.source-excerpt');
+            markText(heading, heading.textContent, selected ? entry.sectionMatch : null);
+            markText(excerpt, excerpt.textContent, selected ? entry.textMatch : null);
+        }
+    });
+    row.append(button);
+    return row;
+}
+
+async function loadReaderNavigation(reader, phrase = '') {
+    reader.navigationController?.abort();
+    const controller = new AbortController();
+    reader.navigationController = controller;
+    const searching = phrase.length > 0;
+    ui.readerOutline.hidden = !searching;
+    ui.readerOutline.textContent = '返回目录';
+    ui.readerPositions.replaceChildren();
+    ui.readerToolsStatus.dataset.error = 'false';
+    ui.readerToolsStatus.textContent = searching ? '正在查找文档…' : '正在读取目录…';
+    try {
+        let entries = searching ? null : reader.outline;
+        if (!entries) {
+            const options = { signal: controller.signal };
+            if (searching) {
+                options.method = 'POST';
+                options.headers = { ...csrfHeaders(), 'Content-Type': 'application/json' };
+                options.body = JSON.stringify({ phrase });
+            }
+            const { data, archived } = await readFromReader(reader, searching ? 'find' : 'outline', options);
+            if (state.reader !== reader || reader.navigationController !== controller) return;
+            reader.archived = archived;
+            entries = data;
+            if (!searching) reader.outline = entries;
+            updateReplacementControl(reader);
+        }
+        ui.readerPositions.replaceChildren(...entries.map(entry => readerPositionRow(reader, entry)));
+        ui.readerToolsStatus.textContent = searching
+            ? (entries.length ? `找到 ${entries.length} 个匹配片段` : '未找到匹配的小节或原句。')
+            : '';
+    } catch (error) {
+        if (state.reader !== reader || reader.navigationController !== controller) return;
+        if ([401, 403, 404].includes(error.status)) {
+            reader.controller?.abort();
+            reader.controller = null;
+            clearReaderContent(reader);
+            ui.readerStatus.textContent = error.message;
+            updateReaderControls(reader);
+            return;
+        }
+        if (!searching) {
+            ui.readerOutline.hidden = false;
+            ui.readerOutline.textContent = '重试目录';
+        }
+        ui.readerToolsStatus.dataset.error = 'true';
+        ui.readerToolsStatus.textContent = error.status ? error.message : '暂时无法读取，请稍后重试。';
+    } finally {
+        if (reader.navigationController === controller) reader.navigationController = null;
     }
 }
 
@@ -1313,6 +1416,21 @@ ui.readerRetry.addEventListener('click', () => {
     if (reader?.retry) void loadReaderPage(reader, reader.retry.part, reader.retry.locate);
 });
 ui.readerReplace.addEventListener('click', confirmReplacement);
+ui.readerTools.addEventListener('toggle', () => {
+    const reader = state.reader;
+    if (reader?.document && ui.readerTools.open && !reader.outline && !reader.navigationController) {
+        void loadReaderNavigation(reader);
+    }
+});
+ui.readerFind.addEventListener('submit', event => {
+    event.preventDefault();
+    const phrase = ui.readerPhrase.value.trim();
+    if (state.reader?.document && phrase) void loadReaderNavigation(state.reader, phrase);
+});
+ui.readerOutline.addEventListener('click', () => {
+    ui.readerPhrase.value = '';
+    if (state.reader?.document) void loadReaderNavigation(state.reader);
+});
 ui.filter.addEventListener('input', renderDocuments);
 ui.archivePanel.addEventListener('toggle', () => void loadArchivedDocuments());
 ui.refreshLibrary.addEventListener('click', async () => {

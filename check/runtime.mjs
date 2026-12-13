@@ -161,7 +161,16 @@ try {
     const page = await http(documentsPath + '/' + rollback.id + '/content?part=1');
     assert.equal(page.status, 200);
     assert.ok((await page.json()).passages.some(passage => passage.text.includes('连续 5 分钟超过 2%')));
-    console.log('Exact search and its referenced passage work after losing the model again.');
+    const outline = await http(documentsPath + '/' + rollback.id + '/outline');
+    assert.equal(outline.status, 200);
+    assert.deepEqual((await outline.json()).map(entry => entry.section), ['应用回滚条件', '回滚后的验证']);
+    const within = await http(documentsPath + '/' + rollback.id + '/find', {
+        method: 'POST', headers: { ...headers, Accept: 'application/json' }, body: JSON.stringify({ phrase: '回滚后的验证' })
+    });
+    assert.equal(within.status, 200);
+    assert.deepEqual(await within.json(), [{ part: 2, page: 0, section: '回滚后的验证', sectionMatch: { start: 0, end: 6 } }]);
+    assert.equal(chats, 2);
+    console.log('Exact search, heading lookup, outline and passage reads work after losing the model again.');
 } catch (error) {
     if (logs.length) console.error(logs.join('\n'));
     throw error;

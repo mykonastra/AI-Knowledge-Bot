@@ -72,8 +72,9 @@ class SecurityConfiguration {
                                 "/readyz", "/healthz", "/api/session").permitAll()
                         .requestMatchers("/oauth2/authorization/github", "/login/oauth2/code/github").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/workspaces/demo/documents",
-                                "/api/workspaces/demo/documents/{id}/content").permitAll()
-                        .requestMatchers(HttpMethod.POST, "/api/workspaces/demo/ask").permitAll()
+                                "/api/workspaces/demo/documents/{id}/content", "/api/workspaces/demo/documents/{id}/outline").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/api/workspaces/demo/ask",
+                                "/api/workspaces/demo/documents/{id}/find").permitAll()
                         .requestMatchers("/api/workspaces/private/**").access(privateSession(workspaceAccess))
                         .anyRequest().denyAll())
                 .requestCache(AbstractHttpConfigurer::disable)

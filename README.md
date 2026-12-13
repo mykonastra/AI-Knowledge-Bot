@@ -18,7 +18,7 @@
 
 在 **仅搜原文** 中单独输入 `P1` 或 `ERR-302` 这类完整编号时，系统优先查正文索引，直接标出命中的编号。正文没有命中时，仍可通过语义检索查找相关章节。一次检索多个编号时，结果会同时列出已找到的片段和缺少依据的编号，导出文本也会保留这项信息。
 
-点击命中可打开原文所在页，阅读器会保留该处高亮。展开长文档后，可以在 **跳至片段** 输入段号直接定位。遇到暂时读取失败，界面保留正在看的片段，并提供 **重试读取**。
+点击命中可打开原文所在页，阅读器会保留该处高亮。展开 **目录与文内查找** 可按小节或 PDF 原页码跳转，也可以在当前文档中查找编号、标题或原句。命中位置可直接打开并高亮。归档文档也可在阅读器中查找，适合替换在用版本前核对内容。已知段号时可用 **跳至片段**。
 
 <details>
 <summary>查看多个编号中仅部分命中的效果</summary>
@@ -96,6 +96,15 @@ docker compose ps
 </details>
 
 <details>
+<summary>查看归档文档内的标题和原句定位</summary>
+
+![在已归档的发布巡检规范里查找证据快照，打开对应小节并高亮命中原句](docs/images/reader-navigation.png)
+
+截图使用虚构巡检规范和模拟登录账号。
+
+</details>
+
+<details>
 <summary>查看编号直查与生成失败后的原文摘录</summary>
 
 ![原文检索高亮 CHK-120，生成接口失败后仍展示带引用的 ERR-302 原文摘录](docs/images/generation-fallback.png)
@@ -159,6 +168,7 @@ flowchart LR
 | 带依据的回答 | 语义检索使用余弦相似度筛选。遇到 P1、ERR-301 或 v1.2.0 这类编号时，先从候选片段或正文索引核对编号。多个编号共享的正文候选被填满时，最多单独补查 4 个尚未找到的编号。所选范围缺少编号依据时直接提示资料不足。应用核对引用编号、数字与时间单位、重复周期、时限方向和可识别的百分比阈值条件。发现改写冲突时显示原文摘录。 |
 | 原文检索 | 仅搜原文通过嵌入模型匹配相关段落，并优先直接返回完整编号的正文命中。精确查找直接读取 Chroma 的正文索引，按片段内的连续文字匹配。嵌入模型暂不可用时，系统也可按问题或前文中的完整编号核对已有正文，沿用当前文档范围和账号权限。 [Chroma 全文检索](https://docs.trychroma.com/docs/querying-collections/full-text-search) |
 | 翻页与定位 | 精确查找的上一页和下一页都沿用提交时的文档范围，以及查询时的索引版本。同一空间写入或删除文档后，点击重新查找可从最新结果的第一页开始。阅读器通过片段 ID 读取指定位置所在的 12 段。 [Chroma 按 ID 读取](https://docs.trychroma.com/reference/chroma-api/record/get-records) |
+| 文档内导航 | 目录根据既有索引元数据聚合连续小节和 PDF 页码。文内查找仅检索当前文档的标题与正文，无需调用模型。目标片段已显示时，浏览器直接定位。私有文档在另一会话归档或恢复后，翻页会继续读取同一 ID。 |
 | 流式体验 | 使用 POST + SSE 发送检索状态和依据。工作台默认在校验后显示结果，开启草稿预览后按浏览器绘制帧更新生成文本。连接空闲时发送注释心跳。用户可以停止当前任务、定位原文或导出本轮结果。 |
 
 默认用 `qwen3-embedding:0.6b` 计算嵌入，用 `qwen2.5:1.5b` 生成。文档文本、向量和问题由部署环境内的 Chroma 与 Ollama 处理。GitHub 用于身份验证。引用编号校验可减少无依据回答，语义正确性仍应通过原文核对。
@@ -222,7 +232,7 @@ v1.6.0 将同一空间内并发到达、检索文本完全相同的冷缓存请�
 
 ```bash
 mvn -B -ntp verify
-node check/runtime.mjs target/ai-knowledge-bot-2.6.0.jar
+node check/runtime.mjs target/ai-knowledge-bot-2.7.0.jar
 node check/smoke.mjs http://localhost:8080
 node check/evaluate.mjs http://localhost:8080
 node check/benchmark.mjs http://localhost:8080 4 answer
@@ -233,7 +243,7 @@ node check/lookup-load.mjs http://localhost:8080 40 8 exact
 node check/lookup-load.mjs http://localhost:8080 20 8 search cold
 ```
 
-Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、文档解析、向量校验与复用、索引失败重试、归档与版本切换、范围隔离、精确翻页、SSE 分片、引用和时限校验。Node.js 20+ 的运行时检查使用 Docker 启动独立 Chroma 卷，用模拟 Ollama 验证冷启动、自动收录、模型参数、阈值校验和原文定位。GitHub CI 也运行该检查。冒烟和固定评估需启动完整服务并启用公开演示。评估脚本检查 10 道固定题，核对预期事实、引用、跨文档检索、高亮和资料不足时的拒答，并输出 JSON。
+Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、文档解析、向量校验与复用、索引失败重试、归档与版本切换、文内查找、范围隔离、精确翻页、SSE 分片、引用和时限校验。Node.js 20+ 的运行时检查使用 Docker 启动独立 Chroma 卷，用模拟 Ollama 验证冷启动、自动收录、模型参数、阈值校验，以及模型不可用时的原文和目录定位。GitHub CI 也运行该检查。冒烟和固定评估需启动完整服务并启用公开演示。评估脚本检查 10 道固定题，核对预期事实、引用、跨文档检索、高亮和资料不足时的拒答，并输出 JSON。
 
 在 72 段的巡检样例中，测试逐页读取了全部命中，并验证了删除后的旧游标拒绝、两账号之间的隔离及浏览器翻页。文档栏、问答区和阅读器分别在桌面和 390、320 像素的窄屏下验证。
 
@@ -267,6 +277,10 @@ v2.6.0 使用真实 Chroma 和模拟 OAuth、Ollama 复测了同名文档升级�
 
 在同一份 Chroma 索引上暂停模拟嵌入响应。v2.5.0 的另一账号执行归档和删除均返回 `429`，v2.6.0 两个操作在嵌入释放前均返回 `204`。集合已建立时，新文档上传的前置查询从 3 次降至 2 次。
 
+v2.7.0 直接读取 v2.6.0 的已有索引。在真实 Chroma 与模拟 OAuth 环境中，打开私有文档后从另一会话归档或恢复，再翻页仍能打开同一文档。归档内的目录与查找接口对其他账号返回 `404`。桌面和 320 像素浏览器复测了小节查找、正文高亮和同页定位。三页 PDF 的第二页为空，目录保留原第 1、3 页。
+
+用同一份 84 片段的虚构巡检标准实测，完整正文接口的 UTF-8 响应体为 127,007 字节，目录接口的 12 项位置为 578 字节。打开阅读器时按需读取正文，目录在展开工具时加载，同页定位复用已显示的片段。
+
 服务在启动 SSE 异步处理前写入安全响应头。每轮 8 个并发请求、共 1,040 个请求的本地复测中，修复前有 7 个响应头无法解析，修复后全部收到合法的 HTTP 响应。 [Spring Security HeaderWriterFilter](https://docs.spring.io/spring-security/site/docs/current/api/org/springframework/security/web/header/HeaderWriterFilter.html)
 
 | 接口 | 用途 |
@@ -276,10 +290,14 @@ v2.6.0 使用真实 Chroma 和模拟 OAuth、Ollama 复测了同名文档升级�
 | `GET /api/session` | 获取空间、登录状态和 CSRF 信息 |
 | `GET /api/workspaces/{demo\|private}/documents` | 列出当前空间的文档，客户端可用响应的 `ETag` 发送 `If-None-Match` |
 | `GET /api/workspaces/{demo\|private}/documents/{id}/content` | 传入 `?part=55` 读取该片段所在页，省略 `part` 返回完整索引段落 |
+| `GET /api/workspaces/{demo\|private}/documents/{id}/outline` | 列出当前文档的小节或 PDF 页码，每项返回第一个片段 |
+| `POST /api/workspaces/{demo\|private}/documents/{id}/find` | 用 JSON 的 `phrase` 查找当前文档中匹配的小节或片段 |
 | `POST /api/workspaces/private/documents` | 上传文档，multipart 字段为 `file`。同一空间重传同名同内容文件时返回已收录记录 |
 | `GET /api/workspaces/private/documents/archived` | 列出当前账号的归档文档 |
 | `POST /api/workspaces/private/documents/archived` | 上传至归档，multipart 字段为 `file`。文件在归档中可预览，恢复或替换后可检索 |
 | `GET /api/workspaces/private/documents/archived/{id}/content` | 读取已归档文档，可用 `part` 定位片段 |
+| `GET /api/workspaces/private/documents/archived/{id}/outline` | 读取当前账号归档文档的目录 |
+| `POST /api/workspaces/private/documents/archived/{id}/find` | 在当前账号的指定归档文档内查找 |
 | `PUT /api/workspaces/private/documents/{id}/archive` | 将当前账号的文档移入归档 |
 | `DELETE /api/workspaces/private/documents/{id}/archive` | 恢复归档文档的检索资格 |
 | `PUT /api/workspaces/private/documents/{id}/replacement/{archivedId}` | 启用同名的归档文档并归档在用版本。成功返回 `204` |
@@ -287,6 +305,8 @@ v2.6.0 使用真实 Chroma 和模拟 OAuth、Ollama 复测了同名文档升级�
 | `POST /api/workspaces/{demo\|private}/ask` | 接收问题、文档范围与查询方式，返回 SSE |
 
 `question` 接收 1–500 个字符，`documentIds` 接收最多 30 个文档 ID。省略范围或传空数组会检索全部文档。已有调用可继续传单个 `documentId`。`mode` 默认是 `answer`，`search` 对应仅搜原文，`exact` 对应精确查找。精确查找返回的 `sources[].match` 是原文首处命中的 UTF-16 起止位置，起点包含，终点排除。
+
+文内查找的 `phrase` 接收 1–500 个字符。结果按片段号排序，`sectionMatch` 与 `textMatch` 分别表示标题和正文首处命中的 UTF-16 起止位置。标题相同的连续片段只报告一次标题命中，正文匹配按片段返回。
 
 问答可传入 `previousQuestions` 接续前文，按时间顺序传最多两条问题，每条 1–500 个字符。`streamDraft` 控制是否返回生成草稿，浏览器默认传 `false`。API 省略该字段时会返回流式增量，兼容已有调用。
 

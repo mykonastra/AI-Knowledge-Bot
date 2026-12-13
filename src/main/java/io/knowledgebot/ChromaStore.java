@@ -46,6 +46,7 @@ final class ChromaStore {
     record IndexedDocument(String id, String title, int chunks, long bytes, String indexedAt) {}
     record LocatedDocument(String workspace, IndexedDocument document) {}
     record DocumentContent(IndexedDocument document, List<DocumentParser.Passage> passages) {}
+    record PassagePosition(int part, int page, String section) {}
     record Match(String documentId, String title, String section, int page, int part, String text, double distance) {}
     record TextPage(List<Match> matches, boolean hasMore) {}
 
@@ -92,6 +93,20 @@ final class ChromaStore {
 
     Optional<DocumentContent> content(String workspace, String docId) {
         return readContent(workspace, docId, Map.of("limit", DocumentParser.MAX_CHUNKS), 1, DocumentParser.MAX_CHUNKS);
+    }
+
+    List<PassagePosition> positions(String workspace, String docId) {
+        JsonNode rows = postToCollection("/get", Map.of("where", scope(workspace, docId),
+                "limit", DocumentParser.MAX_CHUNKS, "include", List.of("metadatas")));
+        List<PassagePosition> positions = new ArrayList<>();
+        for (JsonNode row : rows.path("metadatas")) {
+            int part = row.path("part").asInt();
+            if (part >= 1 && part <= DocumentParser.MAX_CHUNKS && belongsTo(row, workspace, docId)) {
+                positions.add(new PassagePosition(part, row.path("page").asInt(), row.path("section").asText("")));
+            }
+        }
+        positions.sort(Comparator.comparingInt(PassagePosition::part));
+        return positions;
     }
 
     Optional<DocumentContent> contentPage(String workspace, String docId, int first, int last) {

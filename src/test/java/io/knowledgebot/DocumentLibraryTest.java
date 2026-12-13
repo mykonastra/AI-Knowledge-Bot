@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -257,6 +258,46 @@ class DocumentLibraryTest {
                 .isInstanceOfSatisfying(ApiProblem.class,
                         error -> assertThat(error.status()).isEqualTo(HttpStatus.NOT_FOUND));
         verify(store, never()).delete("archive/github-202", "doc");
+        verifyNoInteractions(embeddings);
+    }
+
+    @Test
+    void readerOutlineGroupsAdjacentSectionsAndPreservesOriginalPdfPageNumbers() {
+        String workspace = "github-101";
+        var first = new ChromaStore.PassagePosition(1, 0, "上线准备");
+        var middle = new ChromaStore.PassagePosition(3, 0, "回滚");
+        var last = new ChromaStore.PassagePosition(4, 0, "上线准备");
+        when(store.positions(workspace, "markdown")).thenReturn(List.of(
+                first, new ChromaStore.PassagePosition(2, 0, "上线准备"), middle, last));
+        var pdfStart = new ChromaStore.PassagePosition(1, 2, "");
+        var pdfNext = new ChromaStore.PassagePosition(3, 5, "");
+        when(store.positions("archive/" + workspace, "pdf")).thenReturn(List.of(
+                pdfStart, new ChromaStore.PassagePosition(2, 2, ""), pdfNext));
+
+        assertThat(library.outline(workspace, "markdown", false)).containsExactly(first, middle, last);
+        assertThat(library.outline(workspace, "pdf", true)).containsExactly(pdfStart, pdfNext);
+        assertThatThrownBy(() -> library.outline("github-202", "pdf", true))
+                .isInstanceOfSatisfying(ApiProblem.class, error -> assertThat(error.status()).isEqualTo(HttpStatus.NOT_FOUND));
+        verifyNoInteractions(embeddings);
+    }
+
+    @Test
+    void findInArchivedDocumentMatchesHeadingOnceAndKeepsUtf16TextOffsets() {
+        String workspace = "github-101";
+        String heading = "AUD-270 复核";
+        String body = "🚦请按 AUD-270 办理。";
+        var document = new ChromaStore.IndexedDocument("doc", "巡检.md", 3, 100, "now");
+        when(store.content("archive/" + workspace, "doc")).thenReturn(Optional.of(
+                new ChromaStore.DocumentContent(document, List.of(
+                        new DocumentParser.Passage("记录复核过程。", heading, 0, 1),
+                        new DocumentParser.Passage(body, heading, 0, 2),
+                        new DocumentParser.Passage("AUD-2700 另行办理。", "说明", 0, 3)))));
+
+        var hits = gate.run(() -> library.findInDocument(workspace, "doc", true, "aud-270"));
+
+        assertThat(hits).containsExactly(
+                new DocumentLibrary.PassageHit(1, 0, heading, new TextSearch.Range(0, 7), null),
+                new DocumentLibrary.PassageHit(2, 0, heading, null, new TextSearch.Range(5, 12)));
         verifyNoInteractions(embeddings);
     }
 

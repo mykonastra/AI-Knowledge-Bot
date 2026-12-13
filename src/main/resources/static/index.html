@@ -159,6 +159,17 @@
                 <button id="reader-retry" class="button small outline reader-retry" type="button" hidden>重试读取</button>
                 <button id="reader-replace" class="button small outline reader-replace" type="button" hidden>替换在用版本</button>
             </div>
+            <details class="reader-tools" id="reader-tools" hidden>
+                <summary>目录与文内查找</summary>
+                <form class="reader-find" id="reader-find">
+                    <label class="visually-hidden" for="reader-phrase">查找当前文档的小节或原句</label>
+                    <input id="reader-phrase" type="search" maxlength="500" placeholder="输入小节、编号或原句" required>
+                    <button class="button small outline" type="submit">查找</button>
+                </form>
+                <button class="button small outline" id="reader-outline" type="button" hidden>返回目录</button>
+                <p class="reader-tools-status" id="reader-tools-status" role="status"></p>
+                <ol class="reader-positions" id="reader-positions" aria-label="目录或查找结果"></ol>
+            </details>
             <div class="sources" id="reader-parts"></div>
         </section>
     </aside>

@@ -120,7 +120,7 @@ class ChromaStoreTest {
     }
 
     @Test
-    void readerPageRequestsOnlyItsIdsAndChecksScopeAndPartBeforeReturningText() throws IOException {
+    void readerPageAndOutlineLimitTheirPayloadsAndFilterOutUnownedRows() throws IOException {
         var request = new AtomicReference<String>();
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
@@ -132,10 +132,10 @@ class ChromaStoreTest {
                 request.set(body);
                 json(exchange, 200, """
                         {"documents":["第十四段","其他账号","不在本页","第十三段"],"metadatas":[
-                          {"workspace":"github-101","document_id":"doc","part":14,"parts":24},
+                          {"workspace":"github-101","document_id":"doc","part":14,"parts":24,"section":"维护"},
                           {"workspace":"github-202","document_id":"doc","part":13,"parts":24},
-                          {"workspace":"github-101","document_id":"doc","part":25,"parts":25},
-                          {"workspace":"github-101","document_id":"doc","part":13,"parts":24}
+                          {"workspace":"github-101","document_id":"doc","part":25,"parts":25,"section":"附录"},
+                          {"workspace":"github-101","document_id":"doc","part":13,"parts":24,"section":"维护"}
                         ]}
                         """);
             } else {
@@ -154,6 +154,13 @@ class ChromaStoreTest {
             var body = json.readTree(request.get());
             assertThat(body.path("ids")).isEqualTo(json.readTree("[\"doc-13\",\"doc-14\"]"));
             assertThat(body.path("where").path("$and").path(0).path("workspace").asText()).isEqualTo("github-101");
+            assertThat(store.positions("github-101", "doc")).containsExactly(
+                    new ChromaStore.PassagePosition(13, 0, "维护"),
+                    new ChromaStore.PassagePosition(14, 0, "维护"),
+                    new ChromaStore.PassagePosition(25, 0, "附录"));
+            var outline = json.readTree(request.get());
+            assertThat(outline.path("include")).isEqualTo(json.readTree("[\"metadatas\"]"));
+            assertThat(outline.path("where")).isEqualTo(body.path("where"));
         } finally {
             server.stop(0);
         }

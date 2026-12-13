@@ -4,11 +4,13 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.Semaphore;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -37,6 +39,10 @@ final class DocumentLibrary implements ApplicationRunner {
     private final Semaphore writes = new Semaphore(1);
     private volatile Thread demoIndexer;
     private volatile boolean demoIndexed;
+
+    record PassageHit(int part, int page, String section,
+                      @JsonInclude(JsonInclude.Include.NON_NULL) TextSearch.Range sectionMatch,
+                      @JsonInclude(JsonInclude.Include.NON_NULL) TextSearch.Range textMatch) {}
 
     DocumentLibrary(DocumentParser parser, ChromaStore store, EmbeddingModel embeddings, InferenceGate inference,
                     KnowledgeSettings settings) {
@@ -129,6 +135,40 @@ final class DocumentLibrary implements ApplicationRunner {
     ChromaStore.DocumentContent archivedContent(String workspace, String docId, Integer part) {
         String archive = archiveWorkspace(workspace);
         return part == null ? content(archive, docId) : contentPage(archive, docId, part);
+    }
+
+    List<ChromaStore.PassagePosition> outline(String workspace, String docId, boolean archived) {
+        String location = archived ? archiveWorkspace(workspace) : workspace;
+        var positions = inference.lookup(() -> store.positions(location, docId));
+        if (positions.isEmpty()) {
+            throw notFound();
+        }
+        List<ChromaStore.PassagePosition> sections = new ArrayList<>();
+        for (var position : positions) {
+            if (sections.isEmpty() || sections.getLast().page() != position.page()
+                    || !sections.getLast().section().equals(position.section())) {
+                sections.add(position);
+            }
+        }
+        return sections;
+    }
+
+    List<PassageHit> findInDocument(String workspace, String docId, boolean archived, String phrase) {
+        String location = archived ? archiveWorkspace(workspace) : workspace;
+        var criterion = TextSearch.exact(phrase);
+        return inference.lookup(() -> {
+            List<PassageHit> hits = new ArrayList<>();
+            String previousSection = "";
+            for (var passage : content(location, docId).passages()) {
+                var sectionMatch = previousSection.equals(passage.section()) ? null : criterion.firstIn(passage.section());
+                var textMatch = criterion.firstIn(passage.text());
+                if (sectionMatch != null || textMatch != null) {
+                    hits.add(new PassageHit(passage.part(), passage.page(), passage.section(), sectionMatch, textMatch));
+                }
+                previousSection = passage.section();
+            }
+            return hits;
+        });
     }
 
     ChromaStore.IndexedDocument add(String workspace, String originalName, byte[] bytes) {

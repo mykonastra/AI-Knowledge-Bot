@@ -213,6 +213,31 @@ class WorkspaceSecurityTest {
     }
 
     @Test
+    void readerToolsUseTheAuthenticatedScopeAndProtectPrivateSearchWithCsrf() throws Exception {
+        String id = "a".repeat(64);
+        String archived = "/api/workspaces/private/documents/archived/{id}";
+        String demo = "/api/workspaces/demo/documents/{id}";
+        String query = "{\"phrase\":\" RLS-270 \"}";
+        mvc.perform(get(archived + "/outline", id)).andExpect(status().isUnauthorized());
+        mvc.perform(post(archived + "/find", id).with(github(101)).contentType(MediaType.APPLICATION_JSON).content(query))
+                .andExpect(status().isForbidden());
+        mvc.perform(post(archived + "/find", id).with(github(101)).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"phrase\":\"\"}")).andExpect(status().isBadRequest());
+        verifyNoInteractions(library);
+
+        mvc.perform(get(archived + "/outline?owner=202", id).with(github(101))).andExpect(status().isOk());
+        mvc.perform(post(archived + "/find?owner=101", id).with(github(202)).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content(query)).andExpect(status().isOk());
+        mvc.perform(get(demo + "/outline", id)).andExpect(status().isOk());
+        mvc.perform(post(demo + "/find", id).with(csrf()).contentType(MediaType.APPLICATION_JSON).content(query))
+                .andExpect(status().isOk());
+        verify(library).outline("github-101", id, true);
+        verify(library).findInDocument("github-202", id, true, "RLS-270");
+        verify(library).outline("demo", id, false);
+        verify(library).findInDocument("demo", id, false, "RLS-270");
+    }
+
+    @Test
     void oauthRedirectUsesFixedCallbackStateAndPkce() throws Exception {
         mvc.perform(get("/oauth2/authorization/github").header("X-Forwarded-Host", "other.example"))
                 .andExpect(status().is3xxRedirection())
