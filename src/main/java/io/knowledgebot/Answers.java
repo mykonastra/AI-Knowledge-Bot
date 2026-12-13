@@ -72,7 +72,11 @@ final class Answers {
     record Request(String question, List<String> documentIds, Mode mode, String cursor,
                    List<String> previousQuestions, boolean streamDraft) {}
     record Source(int number, String documentId, String title, String section, int page, int part, String excerpt,
-                  @JsonInclude(JsonInclude.Include.NON_NULL) TextSearch.Range match) {}
+                  @JsonInclude(JsonInclude.Include.NON_NULL) TextSearch.Range match) {
+        List<String> evidence() {
+            return section.isBlank() || section.equals(excerpt) ? List.of(excerpt) : List.of(section, excerpt);
+        }
+    }
     private record Retrieval(List<Source> sources, Set<String> missingCodes, String previousCursor, String nextCursor,
                              String fallback) {
         Retrieval(List<Source> sources, Set<String> missingCodes) {
@@ -491,7 +495,8 @@ final class Answers {
         if (!supportedCodes.containsAll(TextSearch.explicitCodes(answer))) {
             return originalExcerpts(supportingSources, "citationMismatch");
         }
-        if (NumericEvidence.conflicts(answer, supportingSources.stream().map(Source::excerpt).toList())
+        var evidence = supportingSources.stream().flatMap(source -> source.evidence().stream()).toList();
+        if (NumericEvidence.conflicts(answer, evidence)
                 || CodeEvidence.conflicts(answer, requestedCodes, supportingSources)) {
             return originalExcerpts(supportingSources, "quantityMismatch");
         }
@@ -513,7 +518,7 @@ final class Answers {
             if (!excerpts.isEmpty()) {
                 excerpts.append("\n\n");
             }
-            excerpts.append(excerptWithLabel(source));
+            excerpts.append(excerptWithLabel(source, fallback));
             spans.add(appendCitation(excerpts, source.number()));
             cited.add(source.number());
         }
@@ -531,9 +536,9 @@ final class Answers {
         return event("replace", Map.of("text", text.toString(), "citationSpans", List.copyOf(spans)));
     }
 
-    private String excerptWithLabel(Source source) {
+    private String excerptWithLabel(Source source, String fallback) {
         if (TextSearch.explicitCodes(source.excerpt()).containsAll(sourceCodes(source))) {
-            return source.excerpt();
+            return fallback.equals("quantityMismatch") ? String.join("\n", source.evidence()) : source.excerpt();
         }
         String label = source.section().isBlank() ? source.title() : source.title() + " · " + source.section();
         return label + "\n" + source.excerpt();

@@ -238,6 +238,10 @@ try {
     const exact = await ask({ question: '2%', mode: 'exact' });
     assert.equal(exact.at(-1).data.outcome, 'matched');
     assert.ok(exact.find(event => event.name === 'sources').data.some(source => source.page === 0 && source.match));
+    const spaced = await ask({ question: '连续\t5　分钟超过  2%', mode: 'exact' });
+    assert.equal(spaced.at(-1).data.outcome, 'matched');
+    const spacedSources = spaced.find(event => event.name === 'sources').data;
+    assert.ok(spacedSources.some(source => source.excerpt.slice(source.match.start, source.match.end) === '连续 5 分钟超过 2%'));
     const page = await http(documentsPath + '/' + rollback.id + '/content?part=1');
     assert.equal(page.status, 200);
     assert.ok((await page.json()).passages.some(passage => passage.text.includes('连续 5 分钟超过 2%')));

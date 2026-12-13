@@ -26,6 +26,18 @@ class TextSearchTest {
     }
 
     @Test
+    void whitespaceInAPhraseCanMatchWrappedTextAndKeepsUtf16Offsets() {
+        var query = TextSearch.exact("校验 [READY].* 记录");
+        String text = "🚨先校验\n\t[ready].*\u00a0记录。";
+        var hit = query.firstIn(text);
+        assertThat(hit).isNotNull();
+        assertThat(text.substring(hit.start(), hit.end())).isEqualTo("校验\n\t[ready].*\u00a0记录");
+        assertThat(Pattern.compile(query.storagePattern(), Pattern.UNICODE_CHARACTER_CLASS).matcher(text).find()).isTrue();
+        assertThat(query.firstIn("校验 [READY].*日志记录")).isNull();
+        assertThat(query.firstIn("校验[READY].*记录")).isNull();
+    }
+
+    @Test
     void explicitReferencesExcludeOrdinaryProductNamesAndKeepDottedVersions() {
         assertThat(TextSearch.explicitCodes("查 P10、OPS-SVC-302、v1.2.1 和 HTML5。"))
                 .containsExactly("p10", "ops-svc-302", "v1.2.1");

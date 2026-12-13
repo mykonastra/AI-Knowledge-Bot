@@ -26,11 +26,8 @@ final class CodeEvidence {
         for (var source : sources) {
             var heading = TextSearch.explicitCodes(source.section());
             var context = heading.isEmpty() ? TextSearch.titleCodes(source.title()) : heading;
-            for (var clause : clauses(source.excerpt(), context)) {
-                for (String code : clause.codes()) {
-                    evidence.computeIfAbsent(code, ignored -> new ArrayList<>()).add(clause.text());
-                }
-            }
+            source.evidence().stream().flatMap(text -> clauses(text, context).stream()).forEach(clause ->
+                    clause.codes().forEach(code -> evidence.computeIfAbsent(code, ignored -> new ArrayList<>()).add(clause.text())));
         }
         for (var claim : claims) {
             for (String code : claim.codes()) {

@@ -671,6 +671,26 @@ class AnswersTest {
                 .contains("outcome=answered", "cited=[1]");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"回执", "OPS-681 回执"})
+    void numericEvidenceCanComeFromTheCitedHeading(String subject) {
+        var documents = List.of("doc");
+        var heading = subject + "必须在 10 分钟内完成";
+        when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
+        when(store.query(eq("github-101"), eq(documents), any(float[].class), anyInt())).thenReturn(List.of(
+                new ChromaStore.Match("doc", "30 分钟示例.md", heading, 0, 1, "完成回执后请登记工单。", 0.25)));
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"" + subject + "必须在十分钟内完成。\",\"citations\":[1]}")),
+                Flux.just(reply("{\"answer\":\"" + subject + "必须在 30 分钟内完成。\",\"citations\":[1]}")));
+
+        var question = subject + "的完成时限是什么？";
+        assertThat(events(question, documents, Mode.ANSWER).getLast().data().toString())
+                .contains("outcome=answered", "cited=[1]");
+        var unsupported = events(question, documents, Mode.ANSWER);
+        assertThat(unsupported.getLast().data().toString()).contains("outcome=excerpt", "fallback=quantityMismatch");
+        assertThat(unsupported.get(unsupported.size() - 2).data().toString()).contains(heading, "请登记工单");
+    }
+
     @Test
     void anAddedRecurringIntervalFallsBackToTheOneTimeDeadline() {
         retrievedMatch(0.25, "告警发出后 10 分钟内确认一次。");

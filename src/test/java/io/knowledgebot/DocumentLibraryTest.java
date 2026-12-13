@@ -433,7 +433,7 @@ class DocumentLibraryTest {
     }
 
     @Test
-    void repeatedPassageSearchReusesOffsetsWhileChromaChecksTheCurrentDocument() {
+    void repeatedPassageSearchUsesTheCurrentDocumentAfterReimport() {
         String workspace = "github-101";
         var document = new ChromaStore.IndexedDocument("doc", "值班规范.md", 1, 50, "yesterday");
         var afterReimport = new ChromaStore.IndexedDocument("doc", "值班规范.md", 1, 81, "today");
@@ -442,8 +442,7 @@ class DocumentLibraryTest {
                 Optional.of(new ChromaStore.DocumentContent(document, List.of(
                         new DocumentParser.Passage("复核原文。", "", 0, 1)))),
                 Optional.of(new ChromaStore.DocumentContent(afterReimport, List.of(
-                        new DocumentParser.Passage("应重新复核原文。", "", 0, 1)))),
-                Optional.empty());
+                        new DocumentParser.Passage("应重新复核原文。", "", 0, 1)))));
 
         var original = library.findInDocument(workspace, "doc", false, "复核");
         assertThat(library.findInDocument(workspace, "doc", false, "复核")).isEqualTo(original);
@@ -454,6 +453,26 @@ class DocumentLibraryTest {
         assertThatThrownBy(() -> library.findInDocument(workspace, "doc", false, "复核"))
                 .isInstanceOfSatisfying(ApiProblem.class, error -> assertThat(error.status()).isEqualTo(HttpStatus.NOT_FOUND));
         verify(store, times(3)).documents(workspace, "doc", 1);
-        verify(store, times(3)).content(workspace, "doc");
+        verify(store, times(2)).content(workspace, "doc");
+    }
+
+    @Test
+    void differentPassageSearchesReuseOneDocumentReadAndCheckAccessEveryTime() {
+        String workspace = "github-101";
+        var document = new ChromaStore.IndexedDocument("doc", "巡检.md", 2, 100, "now");
+        var content = new ChromaStore.DocumentContent(document, List.of(
+                new DocumentParser.Passage("记录检查结果。", "交接", 0, 1),
+                new DocumentParser.Passage("归档巡检清单。", "复核", 0, 2)));
+        when(store.documents(workspace, "doc", 1)).thenReturn(List.of(document), List.of());
+        when(store.content(workspace, "doc")).thenReturn(Optional.of(content), Optional.of(content), Optional.empty());
+
+        assertThat(library.findInDocument(workspace, "doc", false, "交接"))
+                .containsExactly(new DocumentLibrary.PassageHit(1, 0, "交接", new TextSearch.Range(0, 2), null));
+        assertThat(library.findInDocument(workspace, "doc", false, "巡检"))
+                .containsExactly(new DocumentLibrary.PassageHit(2, 0, "复核", null, new TextSearch.Range(2, 4)));
+        verify(store).content(workspace, "doc");
+        verify(store).documents(workspace, "doc", 1);
+        assertThatThrownBy(() -> library.findInDocument(workspace, "doc", false, "巡检"))
+                .isInstanceOfSatisfying(ApiProblem.class, error -> assertThat(error.status()).isEqualTo(HttpStatus.NOT_FOUND));
     }
 }

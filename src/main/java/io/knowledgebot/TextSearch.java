@@ -1,5 +1,6 @@
 package io.knowledgebot;
 
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.Locale;
@@ -20,6 +21,7 @@ record TextSearch(String storagePattern, Pattern previewPattern) {
             Pattern.CASE_INSENSITIVE);
     private static final Pattern EXPLICIT_CODE = Pattern.compile("p\\d+|v\\d+\\.[a-z0-9._-]+|.*[-_]\\d.*");
     private static final Pattern DOCUMENT_EXTENSION = Pattern.compile("\\.(?:md|txt|docx|pdf)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern WHITESPACE = Pattern.compile("\\s+", Pattern.UNICODE_CHARACTER_CLASS);
     private static final String REGEX_META = "\\.^$|?*+()[]{}";
 
     record Range(int start, int end) {}
@@ -32,8 +34,12 @@ record TextSearch(String storagePattern, Pattern previewPattern) {
                     + "(?![" + CODE_CHARACTERS + "]|" + CODE_PERIOD + "[" + CODE_ALPHANUMERIC + "])";
             return new TextSearch(bounded(literal), Pattern.compile(preview));
         }
-        return new TextSearch("(?i)" + escape(phrase),
-                Pattern.compile(Pattern.quote(phrase), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
+        // Match whitespace runs in both stores while keeping offsets into the unmodified passage.
+        String literal = WHITESPACE.matcher(phrase).matches() ? escape(phrase)
+                : Arrays.stream(WHITESPACE.split(phrase, -1)).map(TextSearch::escape)
+                        .collect(Collectors.joining("\\s+"));
+        return new TextSearch("(?i)" + literal,
+                Pattern.compile(literal, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CHARACTER_CLASS));
     }
 
     static String canonicalCode(String text) {

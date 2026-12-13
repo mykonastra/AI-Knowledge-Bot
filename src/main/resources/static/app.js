@@ -345,7 +345,15 @@ function applyDocumentList(documents) {
     if (kept.size < state.documentIds.size) state.selectionRequired = true;
     state.documentIds = kept;
     state.documents = documents;
-    if (state.reader && !state.reader.archived && !ids.has(state.reader.id)) closeReader();
+    const reader = state.reader;
+    if (reader) {
+        const active = ids.has(reader.id);
+        const archived = state.archivedDocuments.some(doc => doc.id === reader.id);
+        if (active || archived) {
+            reader.archived = !active;
+            updateReplacementControl(reader);
+        } else closeReader();
+    }
 }
 
 function clearArchive() {
@@ -357,9 +365,8 @@ function clearArchive() {
 }
 
 function applyInventory(active, archived) {
-    applyDocumentList(active);
     state.archivedDocuments = archived;
-    if (state.reader?.archived && !archived.some(doc => doc.id === state.reader.id)) closeReader();
+    applyDocumentList(active);
 }
 
 function updateInventory(active, archived) {
@@ -404,12 +411,12 @@ async function loadDocuments() {
     } catch (error) {
         if (version === state.listVersion) {
             if (state.scope === 'private' && [401, 403].includes(error.status)) {
+                clearArchive();
                 applyDocumentList([]);
                 state.listTag = null;
                 state.selectionRequired = false;
                 state.selectionNeedsList = false;
                 state.uploadBatch = null;
-                clearArchive();
                 clearTurns();
                 redraw = true;
             }
@@ -878,6 +885,7 @@ function focusReaderPart(part) {
 }
 
 async function readFromReader(reader, path, options) {
+    const inventory = state.documents;
     const read = archived => {
         const collection = archived ? 'documents/archived' : 'documents';
         return requests(`/api/workspaces/${reader.scope}/${collection}/${reader.id}/${path}`, options);
@@ -891,7 +899,8 @@ async function readFromReader(reader, path, options) {
         archived = !archived;
         response = await read(archived);
     }
-    return { data: await response.json(), archived };
+    const data = await response.json();
+    return { data, archived: inventory === state.documents ? archived : reader.archived };
 }
 
 function clearReaderContent(reader) {

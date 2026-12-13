@@ -30,7 +30,7 @@ final class DocumentLibrary implements ApplicationRunner {
     static final int DOCUMENT_LIMIT = 30;
     private static final int EMBEDDING_BATCH_SIZE = 16;
     private static final int READER_PAGE_SIZE = 12;
-    private static final int MAX_FIND_RESULTS_CACHED = 32;
+    private static final int MAX_FIND_DOCUMENTS_CACHED = 4;
     private static final Comparator<ChromaStore.IndexedDocument> DOCUMENT_ORDER =
             Comparator.comparing(ChromaStore.IndexedDocument::title).thenComparing(ChromaStore.IndexedDocument::id);
     private final DocumentParser parser;
@@ -41,7 +41,7 @@ final class DocumentLibrary implements ApplicationRunner {
     // Only uploads can add documents. Archive, restore and replace preserve the combined quota.
     private final Semaphore uploads = new Semaphore(1);
     private final Semaphore writes = new Semaphore(1);
-    private final LinkedHashMap<FindKey, FindResult> findCache = new LinkedHashMap<>(16, 0.75f, true);
+    private final LinkedHashMap<FindKey, ChromaStore.DocumentContent> findCache = new LinkedHashMap<>(8, 0.75f, true);
     private volatile Thread demoIndexer;
     private volatile boolean demoIndexed;
 
@@ -49,8 +49,7 @@ final class DocumentLibrary implements ApplicationRunner {
                       @JsonInclude(JsonInclude.Include.NON_NULL) TextSearch.Range sectionMatch,
                       @JsonInclude(JsonInclude.Include.NON_NULL) TextSearch.Range textMatch) {}
     record Inventory(List<ChromaStore.IndexedDocument> active, List<ChromaStore.IndexedDocument> archived, int limit) {}
-    private record FindKey(String location, String documentId, String phraseHash) {}
-    private record FindResult(ChromaStore.IndexedDocument document, List<PassageHit> hits) {}
+    private record FindKey(String location, String documentId) {}
 
     DocumentLibrary(DocumentParser parser, ChromaStore store, EmbeddingModel embeddings, InferenceGate inference,
                     KnowledgeSettings settings) {
@@ -172,26 +171,12 @@ final class DocumentLibrary implements ApplicationRunner {
 
     List<PassageHit> findInDocument(String workspace, String docId, boolean archived, String phrase) {
         String location = archived ? archiveWorkspace(workspace) : workspace;
-        var key = new FindKey(location, docId, ChromaStore.sha256(phrase.getBytes(StandardCharsets.UTF_8)));
+        var key = new FindKey(location, docId);
         return inference.lookup(() -> findPassages(key, phrase));
     }
 
     private List<PassageHit> findPassages(FindKey key, String phrase) {
-        FindResult cached;
-        synchronized (findCache) {
-            cached = findCache.get(key);
-        }
-        if (cached != null) {
-            // Chroma still decides access. An import's document ID identifies immutable passage text.
-            if (store.documents(key.location(), key.documentId(), 1).contains(cached.document())) {
-                return cached.hits();
-            }
-            synchronized (findCache) {
-                findCache.remove(key, cached);
-            }
-        }
-
-        var document = content(key.location(), key.documentId());
+        var document = findContent(key);
         var criterion = TextSearch.exact(phrase);
         List<PassageHit> hits = new ArrayList<>();
         String previousSection = "";
@@ -203,14 +188,31 @@ final class DocumentLibrary implements ApplicationRunner {
             }
             previousSection = passage.section();
         }
-        var result = new FindResult(document.document(), List.copyOf(hits));
+        return List.copyOf(hits);
+    }
+
+    private ChromaStore.DocumentContent findContent(FindKey key) {
+        ChromaStore.DocumentContent cached;
         synchronized (findCache) {
-            findCache.put(key, result);
-            if (findCache.size() > MAX_FIND_RESULTS_CACHED) {
+            cached = findCache.get(key);
+        }
+        if (cached != null) {
+            // Chroma checks access and the import receipt even when the document text is cached.
+            var current = store.documents(key.location(), key.documentId(), 1);
+            if (current.contains(cached.document())) return cached;
+            synchronized (findCache) {
+                findCache.remove(key, cached);
+            }
+            if (current.isEmpty()) throw notFound();
+        }
+        var document = content(key.location(), key.documentId());
+        synchronized (findCache) {
+            findCache.put(key, document);
+            if (findCache.size() > MAX_FIND_DOCUMENTS_CACHED) {
                 findCache.pollFirstEntry();
             }
         }
-        return result.hits();
+        return document;
     }
 
     ChromaStore.IndexedDocument add(String workspace, String originalName, byte[] bytes) {
@@ -381,10 +383,9 @@ final class DocumentLibrary implements ApplicationRunner {
                 }
             }
             store.delete(location, docId);
-            String archive = archiveWorkspace(workspace);
             synchronized (findCache) {
-                findCache.keySet().removeIf(key -> key.documentId().equals(docId)
-                        && (key.location().equals(workspace) || key.location().equals(archive)));
+                findCache.remove(new FindKey(workspace, docId));
+                findCache.remove(new FindKey(archiveWorkspace(workspace), docId));
             }
         } finally {
             writes.release();
