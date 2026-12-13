@@ -255,7 +255,8 @@ v1.6.0 将同一空间内并发到达、检索文本完全相同的冷缓存请�
 
 ```bash
 mvn -B -ntp verify
-node check/runtime.mjs target/ai-knowledge-bot-2.9.0.jar
+node check/runtime.mjs target/ai-knowledge-bot-2.10.0.jar
+node check/storage.mjs
 node check/smoke.mjs http://localhost:8080
 node check/evaluate.mjs http://localhost:8080
 node check/benchmark.mjs http://localhost:8080 4 answer
@@ -266,7 +267,9 @@ node check/lookup-load.mjs http://localhost:8080 40 8 exact
 node check/lookup-load.mjs http://localhost:8080 20 8 search cold
 ```
 
-Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、文档解析、向量校验与复用、索引失败重试、归档与版本切换、文内查找、范围隔离、精确翻页、SSE 分片、引用和时限校验。Node.js 20+ 的运行时检查使用 Docker 启动独立 Chroma 卷，用模拟 Ollama 验证冷启动、自动收录、模型参数、阈值校验，以及模型不可用时的原文和目录定位。GitHub CI 也运行该检查。冒烟和固定评估需启动完整服务并启用公开演示。评估脚本检查 10 道固定题，核对预期事实、引用、跨文档检索、高亮和资料不足时的拒答，并输出 JSON。
+Maven 测试覆盖 OAuth2 跳转与 PKCE、CSRF、文档解析、向量校验与复用、索引失败重试、归档与版本切换、文内查找、范围隔离、精确翻页、SSE 分片、引用和时限校验。Node.js 20+ 的运行时检查使用 Docker 启动独立 Chroma 卷，用模拟 Ollama 验证冷启动、自动收录、模型参数、阈值校验，以及模型不可用时的原文和目录定位。备份检查用独立数据卷演练校验失败、恢复及向量检索。Windows 可把 Git for Windows 的 Bash 路径作为参数传给 `check/storage.mjs`。GitHub CI 同时运行两项检查。
+
+冒烟和固定评估需启动完整服务并启用公开演示。评估脚本检查 10 道固定题，核对预期事实、引用、跨文档检索、高亮和资料不足时的拒答，并输出 JSON。
 
 在 72 段的巡检样例中，测试逐页读取了全部命中，并验证了删除后的旧游标拒绝、两账号之间的隔离及浏览器翻页。文档栏、问答区和阅读器分别在桌面和 390、320 像素的窄屏下验证。
 
@@ -311,6 +314,8 @@ v2.8.0 在真实 Chroma 上复用了 v2.7.0 的私有测试索引。模拟嵌入
 v2.9.0 用同一份带删除修订的 Word 文件进行真实 Chroma 复测。旧版收录了撤销的 90 分钟及 45 分钟，新版保留当前的 10 分钟时限。模拟第一次嵌入失败后，浏览器可继续原来的归档重试。复测覆盖同一新版收录回执的复用、替换、回滚、账号隔离和 320 像素界面。
 
 服务在启动 SSE 异步处理前写入安全响应头。每轮 8 个并发请求、共 1,040 个请求的本地复测中，修复前有 7 个响应头无法解析，修复后全部收到合法的 HTTP 响应。 [Spring Security HeaderWriterFilter](https://docs.spring.io/spring-security/site/docs/current/api/org/springframework/security/web/header/HeaderWriterFilter.html)
+
+v2.10.0 将备份归档的校验放到服务重启后。对照演练中，v2.9.0 校验时 Chroma 仍处于停止状态。新版注入校验失败时，应用与 Chroma 均已启动，失败归档未发布。恢复脚本在独立数据卷中启动 Chroma 验证集合目录，集成检查随后读取归档原文并检索在用向量。
 
 | 接口 | 用途 |
 | --- | --- |
@@ -359,4 +364,4 @@ SSE 事件包括 `status`、`sources`、`token`、`replace`、`done` 与 `failur
 
 ## 云端部署
 
-仓库提供单机 Docker Compose、Caddy HTTPS、OAuth2 回调、低内存配置和 Chroma 备份恢复步骤。当前提供本地演示，待云主机开通后再发布公网地址。 [腾讯云 / 阿里云部署步骤](docs/deployment.md)
+仓库提供单机 Docker Compose、Caddy HTTPS、OAuth2 回调、低内存配置和 Chroma 备份恢复演练。当前提供本地演示，待云主机开通后再发布公网地址。 [腾讯云 / 阿里云部署步骤](docs/deployment.md)

@@ -34,6 +34,16 @@ umask 077
 temporary=$(mktemp "$directory/.kb-backup.XXXXXX")
 snapshot=
 running=()
+resume_services() {
+    if (( ${#running[@]} )); then
+        if ! compose start "${running[@]}" >&2; then
+            printf 'Could not restart the previously running services.\n' >&2
+            return 1
+        fi
+        running=()
+    fi
+}
+
 cleanup() {
     local result=$?
     trap - EXIT
@@ -45,8 +55,7 @@ cleanup() {
             result=1
         fi
     fi
-    if (( ${#running[@]} )) && ! compose start "${running[@]}" >&2; then
-        printf 'Could not restart the previously running services.\n' >&2
+    if ! resume_services; then
         result=1
     fi
     if [[ -n $snapshot ]] && ! docker rm "$snapshot" >/dev/null; then
@@ -70,11 +79,18 @@ done
 if (( ${#running[@]} )); then
     compose stop "${running[@]}" >&2
 fi
-docker start --attach "$snapshot" > "$temporary"
-if [[ $(docker inspect --format '{{.State.ExitCode}}' "$snapshot") != 0 ]]; then
+if ! docker start --attach "$snapshot" > "$temporary" ||
+    [[ $(docker inspect --format '{{.State.ExitCode}}' "$snapshot") != 0 ]]
+then
     printf 'Chroma archive creation failed.\n' >&2
     exit 1
 fi
-tar -tzf "$temporary" | grep -Fx './chroma.sqlite3' >/dev/null
-ln -- "$temporary" "$archive"
+# The snapshot is complete. Verify its compressed bytes with the original services running.
+resume_services
+gzip -t -- "$temporary"
+if ! tar --force-local -tzf "$temporary" | grep -Fx './chroma.sqlite3' >/dev/null; then
+    printf 'Chroma archive did not contain its database.\n' >&2
+    exit 1
+fi
+ln -T -- "$temporary" "$archive"
 printf 'Saved Chroma backup to %s\n' "$archive"

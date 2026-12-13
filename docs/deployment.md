@@ -51,35 +51,35 @@ Caddy 在应用的索引探针 `/readyz` 返回 200 后启动，并为已解析�
 
 ## 4. 备份并验证恢复
 
-在低流量时段从项目目录运行。脚本会短暂停止应用和 Chroma，以只读方式备份现有 Chroma 容器实际挂载的数据卷，校验归档后启动先前运行的服务。恢复到外部数据卷后，仍可用同一命令备份。每个 Chroma 容器同时只能运行一次备份。归档包含文档索引和抽取文本，生成后请以私有文件保管。项目在 Git 和 Docker 构建中忽略根目录的 `backups/`。OAuth 配置及其他密钥需要单独保存。 [Docker 容器卷挂载](https://docs.docker.com/reference/cli/docker/container/run/#mount-volumes-from-container---volumes-from)
+在低流量时段从项目目录运行。脚本会暂停应用和 Chroma，以只读方式打包 Chroma 容器实际挂载的数据卷。打包完成后立即重启原先运行的服务，校验通过后才发布归档。恢复到外部数据卷后，仍可用同一命令备份。每个 Chroma 容器同时只能运行一次备份。 [Docker 容器卷挂载](https://docs.docker.com/reference/cli/docker/container/run/#mount-volumes-from-container---volumes-from)
+
+归档包含文档索引和抽取文本，请以私有文件保管。项目在 Git 和 Docker 构建中忽略根目录的 `backups/`。OAuth 配置及其他密钥需要单独保存。
 
 ```bash
 mkdir -p backups
 bash deploy/backup.sh "backups/knowledge-bot-$(date +%F).tar.gz" --production
 ```
 
-先将归档恢复到一个新卷，保留当前数据卷。以下命令适用于本项目刚生成的归档。
+从本项目生成的归档创建一个新卷。恢复期间原实例可以继续运行。脚本先将归档复制到临时目录并检查完整性，再启动一个隔离的 Chroma 容器读取集合目录。临时目录需容纳一份压缩归档，Docker 还需有空间存放解压后的数据卷。成功后输出新卷名称。
 
 ```bash
-archive="$(realpath backups/knowledge-bot-2026-12-12.tar.gz)"
-export KB_RESTORE_VOLUME="$(docker volume create)"
-docker run --rm --network none --entrypoint tar \
-  -v "$KB_RESTORE_VOLUME:/restore" -v "$archive:/archive.tar.gz:ro" \
-  chromadb/chroma:1.5.9 -C /restore -xzf /archive.tar.gz
+archive="backups/knowledge-bot-2026-12-12.tar.gz"
+KB_RESTORE_VOLUME="$(bash deploy/restore.sh "$archive")" && export KB_RESTORE_VOLUME
 ```
 
-保存下列 Compose 覆盖文件为 `compose.restore.yml`。在验证实例读取恢复卷后，再将覆盖文件加入目标实例的启动命令。保留此覆盖文件和变量以供后续更新。
-
-```yaml
-volumes:
-  chroma-data:
-    external: true
-    name: ${KB_RESTORE_VOLUME:?Set the restored Docker volume name}
-```
+确认恢复命令成功后，使用仓库的 `compose.restore.yml` 切换目标实例。先构建镜像，再停应用并切换数据卷，让应用重新建立索引缓存。保留卷名称供后续更新使用，并让同一数据卷只挂载到一个运行中的 Chroma 服务。 [Docker Compose 启动与重建](https://docs.docker.com/reference/cli/docker/compose/up/)
 
 ```bash
-docker compose -f compose.yml -f compose.production.yml -f compose.restore.yml config --quiet
-docker compose -f compose.yml -f compose.production.yml -f compose.restore.yml up -d --build
+restore_files=(-f compose.yml -f compose.production.yml -f compose.restore.yml)
+docker compose "${restore_files[@]}" config --quiet &&
+  docker compose "${restore_files[@]}" build app &&
+  docker compose "${restore_files[@]}" stop app &&
+  docker compose "${restore_files[@]}" up -d --wait
 ```
 
-核对现有登录账号的文档数量、文档片段和引用。保留原卷，回退时用原 Compose 文件组启动服务。 [Docker 卷备份和恢复](https://docs.docker.com/engine/storage/volumes/#back-up-restore-or-migrate-data-volumes)
+切换后登录核对在用与归档文档数量，抽查两类原文，再发起一次语义检索并对照引用。保留原卷。需要回退时，先停止应用，再用原 Compose 文件组启动服务。 [Docker 卷备份和恢复](https://docs.docker.com/engine/storage/volumes/#back-up-restore-or-migrate-data-volumes)
+
+```bash
+docker compose -f compose.yml -f compose.production.yml stop app &&
+  docker compose -f compose.yml -f compose.production.yml up -d --wait
+```

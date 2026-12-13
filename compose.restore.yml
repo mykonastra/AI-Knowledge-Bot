@@ -1,0 +1,4 @@
+volumes:
+  chroma-data:
+    external: true
+    name: ${KB_RESTORE_VOLUME:?Set the restored Docker volume name}
