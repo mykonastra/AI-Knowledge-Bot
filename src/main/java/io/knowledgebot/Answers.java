@@ -210,9 +210,11 @@ final class Answers {
         String question = context.retrievalText();
         var requestedCodes = context.requiredCodes();
         // The permit covers Chroma operations. Waiting for Ollama uses neither a permit nor a worker thread.
-        return embeddings.embedIfNeeded(workspace, question,
-                        () -> !documentIds.isEmpty() || inference.lookup(() -> store.hasDocuments(workspace, List.of())))
-                .subscribeOn(Schedulers.boundedElastic())
+        var queryVector = documentIds.isEmpty()
+                ? embeddings.embedIfNeeded(workspace, question,
+                        () -> inference.lookup(() -> store.hasDocuments(workspace, List.of())))
+                : embeddings.embed(workspace, question);
+        return queryVector
                 .flatMap(vector -> lookupStableIndex(workspace, documentIds, validatedVersion,
                         () -> vectorMatches(workspace, question, documentIds, requestedCodes, vector)))
                 .switchIfEmpty(Mono.just(new Retrieval(List.of(), requestedCodes)))

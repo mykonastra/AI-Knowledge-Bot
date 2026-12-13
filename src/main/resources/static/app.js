@@ -928,7 +928,9 @@ function updateReaderHighlight(reader, highlight) {
 }
 
 async function loadReaderPage(reader, part, locate = false, highlight = reader.highlight) {
-    if (state.reader !== reader || reader.controller) return;
+    if (state.reader !== reader || (reader.controller && !locate)) return;
+    reader.controller?.abort();
+    reader.controller = null;
     reader.retry = null;
     if (locate && focusReaderPart(part)) {
         updateReaderHighlight(reader, highlight);

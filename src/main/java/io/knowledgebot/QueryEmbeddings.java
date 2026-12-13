@@ -13,6 +13,7 @@ import java.util.function.BooleanSupplier;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 @Component
 final class QueryEmbeddings {
@@ -20,6 +21,7 @@ final class QueryEmbeddings {
     private static final long TTL_NANOS = Duration.ofMinutes(5).toNanos();
     private final LinkedHashMap<Key, Entry> cache = new LinkedHashMap<>(16, 0.75f, true);
     private final Map<Key, CompletableFuture<float[]>> inFlight = new HashMap<>();
+    private final Map<String, Mono<Boolean>> documentChecks = new HashMap<>();
     private final EmbeddingModel model;
     private final InferenceGate inference;
 
@@ -35,18 +37,38 @@ final class QueryEmbeddings {
     }
 
     Mono<float[]> embedIfNeeded(String workspace, String question, BooleanSupplier hasDocuments) {
+        return embed(workspace, question, Mono.defer(() -> sharedDocumentCheck(workspace, hasDocuments)));
+    }
+
+    Mono<float[]> embed(String workspace, String question) {
+        return embed(workspace, question, Mono.just(true));
+    }
+
+    private Mono<float[]> embed(String workspace, String question, Mono<Boolean> hasDocuments) {
         Key key = new Key(workspace, ChromaStore.sha256(question.getBytes(StandardCharsets.UTF_8)));
         return Mono.defer(() -> {
             var cached = cachedVector(key);
             if (cached.isPresent()) {
                 return Mono.just(cached.get());
             }
-            if (!hasDocuments.getAsBoolean()) {
-                return Mono.empty();
-            }
             // A cancelled HTTP request only detaches its own subscriber from the shared work.
-            return Mono.fromFuture(sharedVector(key, question), true);
+            return hasDocuments.filter(Boolean::booleanValue)
+                    .flatMap(ignored -> Mono.fromFuture(sharedVector(key, question), true));
         });
+    }
+
+    private Mono<Boolean> sharedDocumentCheck(String workspace, BooleanSupplier read) {
+        synchronized (documentChecks) {
+            // Share active reads only. The next request must observe any intervening library change.
+            return documentChecks.computeIfAbsent(workspace, key -> Mono.fromSupplier(read::getAsBoolean)
+                    .subscribeOn(Schedulers.boundedElastic())
+                    .doOnTerminate(() -> {
+                        synchronized (documentChecks) {
+                            documentChecks.remove(key);
+                        }
+                    })
+                    .cache());
+        }
     }
 
     private CompletableFuture<float[]> sharedVector(Key key, String question) {

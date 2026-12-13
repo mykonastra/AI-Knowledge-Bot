@@ -4,10 +4,14 @@ import java.time.Duration;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
+import java.util.stream.IntStream;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.http.HttpStatus;
+import reactor.core.scheduler.Schedulers;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -69,5 +73,80 @@ class QueryEmbeddingsTest {
                 .isInstanceOf(IllegalStateException.class);
         assertThat(queries.embedIfNeeded("github-101", "几点交接？", () -> true).block(Duration.ofSeconds(4))).containsExactly(1f);
         verify(model, times(2)).embed(anyString());
+    }
+
+    @Test
+    void concurrentColdRequestsShareTheDocumentCheckAndSurviveCancellation() throws Exception {
+        var reads = new AtomicInteger();
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        BooleanSupplier hasDocuments = () -> {
+            if (reads.incrementAndGet() == 1) {
+                started.countDown();
+                try {
+                    assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    throw new CancellationException("Test document check was interrupted");
+                }
+            }
+            return true;
+        };
+        when(model.embed(anyString())).thenReturn(new float[]{1f});
+        var first = queries.embedIfNeeded("github-101", "交接时间？", hasDocuments)
+                .subscribeOn(Schedulers.boundedElastic()).toFuture();
+        try {
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            var remaining = IntStream.range(0, 7).mapToObj(ignored ->
+                    queries.embedIfNeeded("github-101", "交接时间？", hasDocuments).toFuture()).toList();
+            assertThat(first.cancel(false)).isTrue();
+            release.countDown();
+            for (var request : remaining) assertThat(request.get(5, TimeUnit.SECONDS)).containsExactly(1f);
+            assertThat(reads).hasValue(1);
+            verify(model).embed(anyString());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void retriesAnEmptyOrFailedDocumentCheck() {
+        var temporary = new IllegalStateException("index unavailable");
+        var timeout = Duration.ofSeconds(4);
+        assertThat(queries.embedIfNeeded("github-101", "几点交接？", () -> false).block(timeout)).isNull();
+        assertThatThrownBy(() -> queries.embedIfNeeded("github-101", "几点交接？", () -> { throw temporary; })
+                .block(timeout)).isSameAs(temporary);
+
+        when(model.embed(anyString())).thenReturn(new float[]{1f});
+        assertThat(queries.embedIfNeeded("github-101", "几点交接？", () -> true).block(timeout)).containsExactly(1f);
+        verify(model).embed(anyString());
+    }
+
+    @Test
+    void aValidatedSelectionAndOtherWorkspacesDoNotWaitForAnUnscopedCheck() throws Exception {
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var unscoped = queries.embedIfNeeded("github-101", "几点交接？", () -> {
+            started.countDown();
+            try {
+                assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+                return false;
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                throw new CancellationException("Test document check was interrupted");
+            }
+        }).toFuture();
+        try {
+            assertThat(started.await(4, TimeUnit.SECONDS)).isTrue();
+            var timeout = Duration.ofSeconds(4);
+            when(model.embed(anyString())).thenReturn(new float[]{1f});
+            assertThat(queries.embed("github-101", "几点交接？").block(timeout)).containsExactly(1f);
+            assertThat(queries.embedIfNeeded("github-202", "几点交接？", () -> false).block(timeout)).isNull();
+            release.countDown();
+            assertThat(unscoped.get(4, TimeUnit.SECONDS)).isNull();
+            verify(model).embed(anyString());
+        } finally {
+            release.countDown();
+        }
     }
 }

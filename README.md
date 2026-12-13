@@ -243,7 +243,18 @@ flowchart LR
 2. 从 `.env.example` 创建 `.env`，设置 `KB_OAUTH_ENABLED=true`、`GITHUB_OAUTH_CLIENT_ID` 和 `GITHUB_OAUTH_CLIENT_SECRET`，并在 `KB_ALLOWED_GITHUB_IDS` 填入逗号分隔的 GitHub 数字 ID。可在浏览器访问 `https://api.github.com/users/USERNAME`，将 `USERNAME` 替换为实际用户名后查看 `id`。
 3. 执行 `docker compose up -d`，用获准账号登录并进入 **私有空间**。支持批量选择 UTF-8 `.md`、`.txt`、Word `.docx` 和含文本层的 `.pdf`。一次最多选 30 份，每份最多 6 MB、72,000 个可提取字符，每空间最多收录 30 份，含已归档文档。扫描 PDF 需先做文字识别。
 
-若旧 Word 索引遗漏纯标题小节或收录了已撤销的表格内容，或旧 Markdown 索引遗漏了标题，勾选 **上传至归档** 和 **重新提取 Word 或 Markdown**，上传同一原件。打开 **已归档** 核对新提取的内容，再选择 **替换在用版本**。普通重复上传会复用当前所在位置的收录记录。同一原件、同一提取版本的归档重试会返回同一候选。
+Word 导入会识别本地化和自定义段落样式的大纲级别，也会沿样式继承链查找大纲级别。对段落单独设置的大纲级别优先。 [Word 段落样式](https://learn.microsoft.com/en-us/office/open-xml/word/how-to-create-and-add-a-paragraph-style-to-a-word-processing-document) · [样式继承](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.basedon?view=openxml-3.0.1) · [大纲级别](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.outlinelevel?view=openxml-3.0.1)
+
+若旧 Word 索引遗漏了样式标题或纯标题小节，收录了已撤销的表格内容，或旧 Markdown 索引遗漏了标题，勾选 **上传至归档** 和 **重新提取 Word 或 Markdown**，上传同一原件。打开 **已归档** 核对新提取的内容，再选择 **替换在用版本**。普通重复上传会复用当前所在位置的收录记录。同一原件、同一提取版本的归档重试会返回同一候选。
+
+<details>
+<summary>查看 Word 样式继承生成的目录</summary>
+
+![私有空间的归档文档列出三个小节，并定位到从上级样式继承大纲级别的回执标题](docs/images/word-style-outline.png)
+
+截图使用合成 Word 文件、真实 Chroma 和模拟登录账号。
+
+</details>
 
 <details>
 <summary>查看 Word 原件重新提取后的归档候选</summary>
@@ -277,6 +288,8 @@ flowchart LR
 </details>
 
 ## 性能
+
+同一空间内，未选文档范围的语义查询会共用正在进行的 Chroma 文档存在性检查。对照使用真实 Chroma、模拟 Ollama 和同一演示索引。每轮并发提交 8 个相同的冷查询，共跑 3 轮。预检由 v2.16.0 的每轮 8 次降至 v2.17.0 的 1 次。两版每轮均计算 1 次查询向量，并返回相同的引用和 SSE 结束事件。
 
 用同一份 6,290,432 字节的超限 UTF-8 文本做两轮对照，每轮预热后测量 8 次。两版均报出正文超限。自解析开始统计，线程的单次累计分配从 v2.11.0 的约 18.87 MB 降至 v2.12.0 的约 169 KB。
 
@@ -324,7 +337,7 @@ v1.6.0 将同一空间内并发到达、检索文本完全相同的冷缓存请�
 
 ```bash
 mvn -B -ntp verify
-node check/runtime.mjs target/ai-knowledge-bot-2.16.0.jar
+node check/runtime.mjs target/ai-knowledge-bot-2.17.0.jar
 node check/storage.mjs
 node check/smoke.mjs http://localhost:8080
 node check/evaluate.mjs http://localhost:8080
@@ -399,6 +412,8 @@ v2.14.0 用真实 Chroma 复现了另一个会话在两次列表读取之间归�
 v2.15.0 在 30 份文档、共 4,690 段的同一测试索引上，从冷缓存开始重复 5 次单文档小节编号查找。两版结果一致，读取均为 1 次。元数据从全空间的 4,690 段、约 1.57 MB 缩小到所选文档的 180 段、约 60.8 KB。浏览器复测了全角高亮、引用定位，以及模型繁忙、HTTP 503 和流提前结束后的重试恢复。模拟生成把「超过 2%」改为「为 2% 时」，应用显示带引用的原文。
 
 v2.16.0 在真实 Chroma 与模拟 Ollama 上对比 12 个并发 `/healthz` 请求。两版的响应一致，Chroma 和 Ollama 各自收到的探测请求从 12 次降到 1 次。浏览器模拟了健康状态变差、后台停查和恢复到前台后的重新检查，并实测模型不可用时「仅搜原文」仍可定位和导出原词命中。模拟回答把「工作日 17:30」改成「每天 17:30」时，系统展示带引用的原文。
+
+v2.17.0 在 1440 像素和 320 像素宽的浏览器中延迟片段读取，连续点击两个查找结果，确认阅读器定位到最后点击的位置并保留命中高亮。若最后点击的片段已经显示，阅读器直接定位。同一份 Word 样本经旧版导入后为一个普通片段，按新版规则重新提取后得到三个可定位的小节。真实 Chroma 与模拟 OAuth 验证了重复上传、归档审阅、账号隔离、版本替换和回滚。
 
 | 接口 | 用途 |
 | --- | --- |

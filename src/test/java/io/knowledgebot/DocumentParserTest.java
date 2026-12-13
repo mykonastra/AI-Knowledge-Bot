@@ -2,6 +2,7 @@ package io.knowledgebot;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -171,6 +172,56 @@ class DocumentParserTest {
     }
 
     @Test
+    void wordUsesLocalizedStyleIdsAndInheritedOutlineLevels() throws Exception {
+        String document = """
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+                  <w:p><w:r><w:t>说明表仅供值班员使用。</w:t></w:r></w:p>
+                  <w:p><w:pPr><w:pStyle w:val="12"/></w:pPr><w:r><w:t>交接分组</w:t></w:r></w:p>
+                  <w:p><w:pPr><w:pStyle w:val="Review"/></w:pPr><w:r><w:t>OPS-681 必须在两小时内回执</w:t></w:r></w:p>
+                  <w:p><w:pPr><w:pStyle w:val="13"/></w:pPr><w:r><w:t>审批流程</w:t></w:r></w:p>
+                  <w:p><w:pPr><w:pStyle w:val="ReviewBody"/></w:pPr><w:r><w:t>核对工单后记录编号。</w:t></w:r></w:p>
+                  <w:p><w:pPr><w:pStyle w:val="Review"/><w:outlineLvl w:val="9"/></w:pPr><w:r><w:t>此行也是正文。</w:t></w:r></w:p>
+                </w:body></w:document>
+                """;
+        String styles = """
+                <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:style w:type="paragraph" w:styleId="12"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>
+                  <w:style w:type="paragraph" w:styleId="13"><w:name w:val="heading 2"/><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style>
+                  <w:style w:type="paragraph" w:styleId="Section"><w:basedOn w:val="13"/></w:style>
+                  <w:style w:type="paragraph" w:styleId="Review"><w:basedOn w:val="Section"/></w:style>
+                  <w:style w:type="paragraph" w:styleId="ReviewBody"><w:basedOn w:val="Review"/><w:pPr><w:outlineLvl w:val="9"/></w:pPr></w:style>
+                </w:styles>
+                """;
+
+        assertThat(parser.parse("交接.docx", docx(document, styles))).containsExactly(
+                new DocumentParser.Passage("说明表仅供值班员使用。", "", 0, 1),
+                new DocumentParser.Passage("OPS-681 必须在两小时内回执", "OPS-681 必须在两小时内回执", 0, 2),
+                new DocumentParser.Passage("核对工单后记录编号。\n此行也是正文。", "审批流程", 0, 3));
+    }
+
+    @Test
+    void wordKeepsTextWhenOptionalStylesAreBrokenCyclicOrOversized() throws Exception {
+        String document = """
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+                  <w:p><w:pPr><w:pStyle w:val="A"/></w:pPr><w:r><w:t>常规说明。</w:t></w:r></w:p>
+                  <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>收尾</w:t></w:r></w:p>
+                  <w:p><w:r><w:t>记录复核结果。</w:t></w:r></w:p>
+                </w:body></w:document>
+                """;
+        String cyclic = """
+                <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:style w:type="paragraph" w:styleId="A"><w:basedOn w:val="B"/></w:style>
+                  <w:style w:type="paragraph" w:styleId="B"><w:basedOn w:val="A"/></w:style>
+                </w:styles>
+                """;
+        for (String styles : List.of(cyclic, "<w:styles", " ".repeat(1024 * 1024) + cyclic)) {
+            assertThat(parser.parse("旧文件.docx", docx(document, styles))).containsExactly(
+                    new DocumentParser.Passage("常规说明。", "", 0, 1),
+                    new DocumentParser.Passage("记录复核结果。", "收尾", 0, 2));
+        }
+    }
+
+    @Test
     void wordImportsTheCurrentTableAndIgnoresTrackedDeletedRowsAndCells() throws Exception {
         var passages = parser.parse("确认时限.docx", docx("""
                 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -255,11 +306,20 @@ class DocumentParserTest {
     }
 
     private byte[] docx(String xml) throws Exception {
+        return docx(xml, null);
+    }
+
+    private byte[] docx(String xml, String styles) throws Exception {
         var output = new ByteArrayOutputStream();
         try (var zip = new ZipOutputStream(output)) {
             zip.putNextEntry(new ZipEntry("word/document.xml"));
             zip.write(xml.getBytes(StandardCharsets.UTF_8));
             zip.closeEntry();
+            if (styles != null) {
+                zip.putNextEntry(new ZipEntry("word/styles.xml"));
+                zip.write(styles.getBytes(StandardCharsets.UTF_8));
+                zip.closeEntry();
+            }
         }
         return output.toByteArray();
     }
