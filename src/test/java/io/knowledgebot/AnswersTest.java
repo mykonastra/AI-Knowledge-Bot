@@ -2,6 +2,7 @@ package io.knowledgebot;
 
 import java.net.URI;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -84,6 +85,32 @@ class AnswersTest {
         assertThat(afterDeletion.getLast().data().toString()).contains("status=409", "code=documentScopeChanged");
         verify(store, times(2)).requireDocuments("github-101", scope);
         verify(store).query(eq("github-101"), eq(scope), any(float[].class), eq(4));
+        verifyNoInteractions(chat);
+    }
+
+    @Test
+    void semanticSearchRefillsRepeatedPassagesWithoutCollapsingDifferentEvidenceLocations() {
+        var documents = List.of("manual", "policy");
+        String question = "记录巡检需要注意什么？";
+        when(embeddings.embed(anyString())).thenReturn(new float[]{1f});
+        String repeated = "登记巡检编号。";
+        var top = IntStream.rangeClosed(1, 4).mapToObj(part ->
+                new ChromaStore.Match("manual", "值班手册", "交接", 1, part, repeated, 0.1)).toList();
+        var expanded = new ArrayList<>(top);
+        expanded.addAll(List.of(
+                new ChromaStore.Match("manual", "值班手册", "交接", 2, 5, repeated, 0.15),
+                new ChromaStore.Match("manual", "值班手册", "抽查", 2, 6, repeated, 0.2),
+                new ChromaStore.Match("policy", "巡检制度", "交接", 1, 1, "回执需要保留至下一班。", 0.25)));
+        when(store.query(eq("github-101"), eq(documents), any(float[].class), eq(4))).thenReturn(top);
+        when(store.query(eq("github-101"), eq(documents), any(float[].class), eq(16))).thenReturn(expanded);
+
+        var result = events(question, documents, Mode.SEARCH);
+        assertThat(result).extracting(ServerSentEvent::event).containsExactly("status", "sources", "done");
+        var sources = ((List<?>) result.get(1).data()).stream().map(Answers.Source.class::cast).toList();
+        assertThat(sources).extracting(Answers.Source::part).containsExactly(1, 5, 6, 1);
+        assertThat(sources.getLast().documentId()).isEqualTo("policy");
+        assertThat(sources.getLast().excerpt()).isEqualTo("回执需要保留至下一班。");
+        verify(store).query(eq("github-101"), eq(documents), any(float[].class), eq(16));
         verifyNoInteractions(chat);
     }
 

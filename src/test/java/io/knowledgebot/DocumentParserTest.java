@@ -200,6 +200,29 @@ class DocumentParserTest {
     }
 
     @Test
+    void wordKeepsTheVisibleBodyAndTableTextWhenRunsAreDirectlyHidden() throws Exception {
+        var passages = parser.parse("当前流程.docx", docx("""
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+                  <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+                    <w:r><w:rPr><w:vanish/></w:rPr><w:t>弃用说明 </w:t></w:r><w:r><w:t>复核时限</w:t></w:r>
+                  </w:p>
+                  <w:p><w:r><w:rPr><w:vanish w:val="true"/></w:rPr><w:t>原 90 分钟方案。</w:t><w:br/></w:r>
+                    <w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t>收到工单后在 10 分钟内确认。</w:t></w:r>
+                  </w:p>
+                  <w:tbl><w:tr>
+                    <w:tc><w:p><w:r><w:rPr><w:vanish w:val="on"/></w:rPr><w:t>旧标签</w:t></w:r>
+                      <w:r><w:t>当前标签</w:t></w:r></w:p></w:tc>
+                    <w:tc><w:p><w:r><w:rPr><w:rPrChange w:id="7"><w:rPr><w:vanish/></w:rPr></w:rPrChange></w:rPr>
+                      <w:t>值班回执</w:t></w:r></w:p></w:tc>
+                  </w:tr></w:tbl>
+                </w:body></w:document>
+                """));
+
+        assertThat(passages).containsExactly(new DocumentParser.Passage(
+                "收到工单后在 10 分钟内确认。\n当前标签 | 值班回执", "复核时限", 0, 1));
+    }
+
+    @Test
     void wordKeepsTextWhenOptionalStylesAreBrokenCyclicOrOversized() throws Exception {
         String document = """
                 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>

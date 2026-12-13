@@ -229,7 +229,7 @@ class DocumentLibraryTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"docx-v3", "docx-v2"})
+    @ValueSource(strings = {"docx-v4", "docx-v3", "docx-v2"})
     void ordinaryWordRetryReusesAnImportFromThePreviousParserRevision(String previousRevision) {
         String workspace = "github-101";
         String archive = "archive/" + workspace;
@@ -237,12 +237,13 @@ class DocumentLibraryTest {
         byte[] bytes = {1, 3, 5};
         String identity = workspace + "\n" + title + "\n" + ChromaStore.sha256(bytes);
         String legacy = ChromaStore.sha256(identity.getBytes(StandardCharsets.UTF_8));
-        var revisions = List.of("docx-v4", "docx-v3", "docx-v2").stream().collect(Collectors.toMap(
-                revision -> revision, revision -> ChromaStore.sha256((identity + "\n" + revision).getBytes(StandardCharsets.UTF_8))));
-        String previous = revisions.get(previousRevision);
+        var ids = DocxText.EXTRACTION_REVISIONS.stream()
+                .map(revision -> ChromaStore.sha256((identity + "\n" + revision).getBytes(StandardCharsets.UTF_8)))
+                .collect(Collectors.toCollection(ArrayList::new));
+        ids.add(legacy);
+        String previous = ChromaStore.sha256((identity + "\n" + previousRevision).getBytes(StandardCharsets.UTF_8));
         var existing = new ChromaStore.IndexedDocument(previous, title, 1, bytes.length, "then");
-        when(store.findDocuments(workspace, archive, List.of(revisions.get("docx-v4"), revisions.get("docx-v3"),
-                revisions.get("docx-v2"), legacy)))
+        when(store.findDocuments(workspace, archive, ids))
                 .thenReturn(Map.of(previous, new ChromaStore.LocatedDocument(workspace, existing)));
 
         assertThat(library.add(workspace, title, bytes)).isEqualTo(existing);

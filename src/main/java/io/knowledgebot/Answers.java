@@ -3,6 +3,7 @@ package io.knowledgebot;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -43,6 +44,7 @@ final class Answers {
     private static final int MAX_SOURCES = 4;
     private static final int MAX_LOOKUP_OFFSET = DocumentLibrary.DOCUMENT_LIMIT * DocumentParser.MAX_CHUNKS;
     private static final int IDENTIFIER_CANDIDATES = 8;
+    private static final int CANDIDATE_REFILL_FACTOR = 4;
     private static final int EXACT_CANDIDATES = 16;
     private static final int MAX_DRAFT_LENGTH = 16_384;
     private static final Logger LOG = LoggerFactory.getLogger(Answers.class);
@@ -86,6 +88,11 @@ final class Answers {
     }
     private record PromptSource(int number, String title, String section, String text) {}
     private record RankingKey(String workspace, String version, List<String> documents, QuestionContext context, Mode mode) {}
+    private record PassageContent(String document, int page, String section, String text) {
+        static PassageContent of(ChromaStore.Match match) {
+            return new PassageContent(match.documentId(), match.page(), match.section(), match.text());
+        }
+    }
     private record PromptInput(String question,
                                @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> previousQuestions,
                                List<PromptSource> sources) {}
@@ -285,9 +292,13 @@ final class Answers {
                                     Set<String> requestedCodes, float[] vector) {
         var identifiers = TextSearch.identifiers(question);
         int candidates = identifiers.isEmpty() ? MAX_SOURCES : IDENTIFIER_CANDIDATES;
-        List<ChromaStore.Match> aboveThreshold = store.query(workspace, documentIds, vector, candidates).stream()
-                .filter(match -> 1 - match.distance() >= settings.retrievalThreshold()).toList();
-        var candidatesByRelevance = relevantSections(question, identifiers, aboveThreshold);
+        var first = store.query(workspace, documentIds, vector, candidates);
+        var distinct = distinctSemanticMatches(first);
+        if (first.size() == candidates && distinct.size() < first.size() && first.stream().allMatch(this::aboveThreshold)) {
+            // A copied paragraph can fill the initial window. Widen it only when duplicates displaced candidates.
+            distinct = distinctSemanticMatches(store.query(workspace, documentIds, vector, candidates * CANDIDATE_REFILL_FACTOR));
+        }
+        var candidatesByRelevance = relevantSections(question, identifiers, distinct);
         if (requestedCodes.isEmpty()) {
             return new Retrieval(numbered(candidatesByRelevance.stream().limit(MAX_SOURCES).toList()), Set.of());
         }
@@ -299,19 +310,28 @@ final class Answers {
             coverOriginalCodes(workspace, documentIds, requiredCodes, chosen);
         }
         if (requiredCodes.isEmpty()) {
+            var seen = chosen.stream().map(PassageContent::of).collect(Collectors.toCollection(HashSet::new));
             for (var match : candidatesByRelevance) {
                 if (chosen.size() == MAX_SOURCES) {
                     break;
                 }
                 var sectionCodes = TextSearch.explicitCodes(match.section());
                 if ((sectionCodes.isEmpty() || sectionCodes.stream().anyMatch(requestedCodes::contains))
-                        && chosen.stream().noneMatch(existing ->
-                        existing.documentId().equals(match.documentId()) && existing.part() == match.part())) {
+                        && seen.add(PassageContent.of(match))) {
                     chosen.add(match);
                 }
             }
         }
         return new Retrieval(numbered(chosen), requiredCodes);
+    }
+
+    private List<ChromaStore.Match> distinctSemanticMatches(List<ChromaStore.Match> matches) {
+        var seen = new HashSet<PassageContent>();
+        return matches.stream().filter(this::aboveThreshold).filter(match -> seen.add(PassageContent.of(match))).toList();
+    }
+
+    private boolean aboveThreshold(ChromaStore.Match match) {
+        return 1 - match.distance() >= settings.retrievalThreshold();
     }
 
     private Retrieval fallbackForCodes(String workspace, List<String> documentIds, Set<String> codes, String fallback) {

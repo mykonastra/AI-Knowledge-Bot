@@ -28,7 +28,7 @@ const state = {
     session: null, scope: null, documentIds: new Set(), documents: [], turns: [], active: null,
     sourceTurn: null, reader: null, loading: false, writing: false, listVersion: 0, listTag: null,
     selectionRequired: false, selectionNeedsList: false, previousQuestions: [], uploadBatch: null,
-    archivedDocuments: [], libraryLimit: null
+    archivedDocuments: [], libraryLimit: null, pendingPassageHash: null
 };
 const indexingDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' });
 const pendingPassageKey = 'kb.pending-passage';
@@ -501,9 +501,28 @@ async function followPassageLink(link, listing) {
         libraryMessage('此部署未开启公开演示。', true);
         return;
     }
-    await listing;
+    if (state.writing && state.scope !== link.scope) {
+        state.pendingPassageHash = link.hash;
+        return;
+    }
+    await (listing ?? selectWorkspace(link.scope));
     if (state.scope !== link.scope || !visibleScope() || location.hash !== link.hash) return;
-    await openReader(link.id, '文档片段', link.part, byId('evidence-title'));
+    const reader = state.reader;
+    if (reader?.id === link.id && reader.scope === link.scope) {
+        reader.fromLink = true;
+        await loadReaderPage(reader, link.part, true, null);
+        return;
+    }
+    const archived = state.archivedDocuments.some(doc => doc.id === link.id);
+    await openReader(link.id, '文档片段', link.part, byId('evidence-title'), { archived, fromLink: true });
+}
+
+function followCurrentPassageLink() {
+    if (!state.session) return;
+    state.pendingPassageHash = null;
+    const link = parsePassageLink(location.hash);
+    if (link) void followPassageLink(link);
+    else if (state.reader?.fromLink) closeReader();
 }
 
 async function start() {
@@ -825,10 +844,10 @@ function closeReader(restoreFocus = false) {
     }
 }
 
-function openReader(id, title, part, origin, { source = null, archived = false } = {}) {
+function openReader(id, title, part, origin, { source = null, archived = false, fromLink = false } = {}) {
     closeReader();
     const reader = {
-        id, origin, scope: state.scope, archived, controller: null,
+        id, origin, scope: state.scope, archived, fromLink, controller: null,
         highlight: source?.match ? { part: source.part, textMatch: source.match, excerpt: source.excerpt } : null,
         previous: null, next: null, chunks: 0, summary: '', retry: null, document: null,
         outline: null, navigationController: null
@@ -1324,6 +1343,9 @@ async function writeDocument(work) {
     } finally {
         state.writing = false;
         updateComposer();
+        const pending = state.pendingPassageHash;
+        state.pendingPassageHash = null;
+        if (pending === location.hash) followCurrentPassageLink();
     }
 }
 
@@ -1469,12 +1491,7 @@ function retryableRequest(status) {
 byId('demo-tab').addEventListener('click', () => selectWorkspace('demo'));
 byId('private-tab').addEventListener('click', () => selectWorkspace('private'));
 for (const id of ['login', 'welcome-login']) byId(id).addEventListener('click', rememberPassageForLogin);
-window.addEventListener('hashchange', () => {
-    const link = parsePassageLink(location.hash);
-    if (!link || !state.session) return;
-    const listing = link.scope !== 'demo' || state.session.demoEnabled ? selectWorkspace(link.scope) : undefined;
-    void followPassageLink(link, listing);
-});
+window.addEventListener('hashchange', followCurrentPassageLink);
 ui.libraryToggle.addEventListener('click', () => {
     const expanded = ui.libraryToggle.getAttribute('aria-expanded') !== 'true';
     ui.libraryToggle.setAttribute('aria-expanded', String(expanded));

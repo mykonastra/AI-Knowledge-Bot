@@ -17,7 +17,7 @@ import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
 
 final class DocxText {
-    static final List<String> EXTRACTION_REVISIONS = List.of("docx-v4", "docx-v3", "docx-v2");
+    static final List<String> EXTRACTION_REVISIONS = List.of("docx-v5", "docx-v4", "docx-v3", "docx-v2");
     private static final int BODY = -1;
     private static final int MAX_DOCUMENT_BYTES = 8 * 1024 * 1024;
     private static final int MAX_STYLES_BYTES = 1024 * 1024;
@@ -178,15 +178,52 @@ final class DocxText {
                 continue;
             }
             switch (xml.getLocalName()) {
-                case "t" -> text.append(xml.getElementText());
-                case "tab" -> text.append('\t');
-                case "br", "cr" -> text.append('\n');
                 case "pPr" -> format = readParagraphFormat(xml);
-                case "drawing", "pict", "del", "moveFrom", "pPrChange" -> skipRestOfElement(xml);
-                default -> { }
+                case "r" -> readRun(xml, text);
+                default -> appendText(xml, text);
             }
         }
         throw new XMLStreamException("Incomplete Word paragraph");
+    }
+
+    private static void readRun(XMLStreamReader xml, StringBuilder text) throws XMLStreamException {
+        while (xml.hasNext()) {
+            xml.next();
+            if (xml.isEndElement() && wordElement(xml, "r")) return;
+            if (!xml.isStartElement() || !wordNamespace(xml)) continue;
+            if (wordElement(xml, "rPr")) {
+                if (directlyHidden(xml)) {
+                    skipRestOfElement(xml);
+                    return;
+                }
+            } else {
+                appendText(xml, text);
+            }
+        }
+        throw new XMLStreamException("Incomplete Word run");
+    }
+
+    private static boolean directlyHidden(XMLStreamReader xml) throws XMLStreamException {
+        boolean hidden = false;
+        while (xml.nextTag() == XMLStreamReader.START_ELEMENT) {
+            if (wordElement(xml, "vanish")) {
+                String value = wordAttribute(xml, "val");
+                hidden = value == null || value.equals("true") || value.equals("on") || value.equals("1");
+            }
+            // A tracked change can contain prior properties. Only inspect the current run properties.
+            skipRestOfElement(xml);
+        }
+        return hidden;
+    }
+
+    private static void appendText(XMLStreamReader xml, StringBuilder text) throws XMLStreamException {
+        switch (xml.getLocalName()) {
+            case "t" -> text.append(xml.getElementText());
+            case "tab" -> text.append('\t');
+            case "br", "cr" -> text.append('\n');
+            case "drawing", "pict", "del", "moveFrom", "pPrChange" -> skipRestOfElement(xml);
+            default -> { }
+        }
     }
 
     private static ParagraphFormat readParagraphFormat(XMLStreamReader xml) throws XMLStreamException {
