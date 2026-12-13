@@ -15,6 +15,7 @@ final class NumericEvidence {
     private static final String COUNT_UNIT = "(?:次|项|份|条|台|人|名|件|笔|页|步)";
     private static final String RATE = "[+-]?" + DECIMAL + "[%‰]";
     private static final String THRESHOLD_VALUE = "(?:" + RATE + "|" + DECIMAL + "\\s*" + COUNT_UNIT + ")";
+    private static final String CONDITIONAL_EQUALITY = "(?:为|是)(?=\\s*" + THRESHOLD_VALUE + "\\s*(?:时|则|的?情况下))";
     private static final String HAN_DIGITS = "零一二三四五六七八九";
     private static final String HAN_NONZERO = "[一二两三四五六七八九]";
     private static final String HAN_TENS = HAN_NONZERO + "十" + HAN_NONZERO + "?";
@@ -45,7 +46,7 @@ final class NumericEvidence {
     private static final Pattern THRESHOLD = Pattern.compile(
             "(?:" + SUSTAINED + "\\s*(?:(?:且|并且?)\\s*)?)?"
             + "(?:(不超过|未超过|不得超过|不高于|不大于|至多|最多|小于等于|不低于|不小于|不少于|至少|大于等于|"
-            + "未达到|达到|超过|高于|大于|低于|小于|少于|不足|等于|>=|<=|[><≥≤=])"
+            + "未达到|达到|超过|高于|大于|低于|小于|少于|不足|等于|" + CONDITIONAL_EQUALITY + "|>=|<=|[><≥≤=])"
             + "\\s*(?:(?:重试|尝试|保留|收录|上传)\\s*)?(" + THRESHOLD_VALUE + ")"
             + "|(?<![0-9.])(" + THRESHOLD_VALUE + ")\\s*(及以上|或以上|及以下|或以下|以上|以下|以内))"
             + "(?:\\s*(?:(?:且|并且?)\\s*)?" + SUSTAINED + ")?");
@@ -128,7 +129,7 @@ final class NumericEvidence {
                     "以上", "及以上", "或以上" -> Relation.AT_LEAST;
             case "未达到", "低于", "小于", "少于", "不足", "<" -> Relation.BELOW;
             case "超过", "高于", "大于", ">" -> Relation.ABOVE;
-            case "等于", "=" -> Relation.EQUAL;
+            case "等于", "=", "为", "是" -> Relation.EQUAL;
             default -> throw new IllegalArgumentException("Unrecognized comparison");
         };
     }

@@ -211,14 +211,16 @@ final class ChromaStore {
         return readText(workspace, documentIds, exactPattern, 0, limit, false).matches();
     }
 
-    List<LabeledPassage> labels(String workspace) {
-        JsonNode rows = postToCollection("/get", Map.of("where", scope(workspace, null), "include", List.of("metadatas"),
-                "limit", DocumentLibrary.DOCUMENT_LIMIT * DocumentParser.MAX_CHUNKS));
+    List<LabeledPassage> labels(String workspace, String documentId) {
+        int limit = (documentId == null ? DocumentLibrary.DOCUMENT_LIMIT : 1) * DocumentParser.MAX_CHUNKS;
+        JsonNode rows = postToCollection("/get", Map.of("where", scope(workspace, documentId),
+                "include", List.of("metadatas"), "limit", limit));
         List<LabeledPassage> labels = new ArrayList<>();
         for (JsonNode row : rows.path("metadatas")) {
             int part = row.path("part").asInt();
-            if (part >= 1 && part <= DocumentParser.MAX_CHUNKS && matchesSelection(row, workspace, List.of())) {
-                labels.add(new LabeledPassage(new PassageKey(row.path("document_id").asText(), part),
+            String id = row.path("document_id").asText();
+            if (part >= 1 && part <= DocumentParser.MAX_CHUNKS && !id.isEmpty() && belongsTo(row, workspace, documentId)) {
+                labels.add(new LabeledPassage(new PassageKey(id, part),
                         row.path("title").asText(""), row.path("section").asText("")));
             }
         }

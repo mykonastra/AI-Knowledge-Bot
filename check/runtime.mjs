@@ -152,12 +152,16 @@ try {
     assert.equal(conflicting.at(-1).data.outcome, 'excerpt');
     assert.equal(conflicting.at(-1).data.fallback, 'quantityMismatch');
     assert.match(conflicting.find(event => event.name === 'replace').data.text, /连续 5 分钟超过 2%/);
+    generated = '核心接口错误率连续五分钟为百分之二时触发回滚。';
+    const equality = await ask({ question: '核心接口错误率怎样才触发回滚？' });
+    assert.equal(equality.at(-1).data.fallback, 'quantityMismatch');
+    assert.match(equality.find(event => event.name === 'replace').data.text, /连续 5 分钟超过 2%/);
     generated = '核心接口错误率连续五分钟高于百分之二时触发回滚。';
     const grounded = await ask({ question: '核心接口错误率怎样才触发回滚？' });
     assert.equal(grounded.at(-1).data.outcome, 'answered');
     assert.deepEqual(grounded.at(-1).data.cited, [1]);
-    assert.equal(chats, 2);
-    console.log('The HTTP model payload keeps configured options and checks both generated thresholds.');
+    assert.equal(chats, 3);
+    console.log('The HTTP model payload keeps configured options and distinguishes exceeding a threshold from equality.');
 
     const incidentManual = documents.find(document => document.title === '生产故障分级.md');
     assert.ok(incidentManual);
@@ -174,7 +178,7 @@ try {
     generated = 'P1 在 10 分钟内确认。P2 在 30 分钟内确认。';
     const actualDeadlines = await ask(comparison);
     assert.equal(actualDeadlines.at(-1).data.outcome, 'answered');
-    assert.equal(chats, 5);
+    assert.equal(chats, 6);
     console.log('Identifier-specific checks reject swapped or unassigned deadlines and keep the independently supported equal duration.');
 
     const review = { documentId: incidentManual.id, question: 'P1 复盘的时限是什么？' };
@@ -187,7 +191,7 @@ try {
     const rightReview = await ask(review);
     assert.equal(rightReview.at(-1).data.outcome, 'answered');
     assert.deepEqual(rightReview.at(-1).data.cited, [1]);
-    assert.equal(chats, 7);
+    assert.equal(chats, 8);
     console.log('Chinese deadlines and percentage phrases are checked against equivalent Arabic values and the cited source.');
 
     const release = documents.find(document => document.title === '版本发布规范.md');
@@ -202,10 +206,15 @@ try {
     assert.equal(rightWindow.at(-1).data.outcome, 'answered');
     const citedWindow = rightWindow.find(event => event.name === 'replace').data;
     assert.deepEqual(citedWindow.citationSpans.map(span => citedWindow.text.slice(span.start, span.end)), ['[1]']);
-    assert.equal(chats, 9);
+    assert.equal(chats, 10);
     console.log('The cited clock window rejects a nearby freeze day and accepts equivalent weekday notation.');
 
     online = false;
+    const fullWidth = await ask({ question: 'Ｐ１', mode: 'search', documentId: incidentManual.id });
+    assert.equal(fullWidth.at(-1).data.outcome, 'matched');
+    const fullWidthMatches = fullWidth.find(event => event.name === 'sources').data;
+    assert.ok(fullWidthMatches.length > 0 && fullWidthMatches.every(source => source.match
+        && source.excerpt.slice(source.match.start, source.match.end) === 'P1'));
     const exact = await ask({ question: '2%', mode: 'exact' });
     assert.equal(exact.at(-1).data.outcome, 'matched');
     assert.ok(exact.find(event => event.name === 'sources').data.some(source => source.page === 0 && source.match));
@@ -232,7 +241,7 @@ try {
         assert.equal(stale[1].data.status, 409);
         assert.equal(stale[1].data.code, 'documentScopeChanged');
     }
-    assert.equal(chats, 9);
+    assert.equal(chats, 10);
     console.log('Exact search, heading lookup, outline and passage reads work after losing the model again.');
 } catch (error) {
     if (logs.length) console.error(logs.join('\n'));

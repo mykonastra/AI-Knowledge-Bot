@@ -4,7 +4,6 @@ import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Set;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -12,6 +11,10 @@ record TextSearch(String storagePattern, Pattern previewPattern) {
     private static final String ASCII_WORD = "[a-z0-9_-]";
     private static final String JAVA_START = "(?<!" + ASCII_WORD + ")";
     private static final String JAVA_END = "(?!" + ASCII_WORD + "|\\.[a-z0-9])";
+    private static final int WIDTH_OFFSET = '！' - '!';
+    private static final String CODE_ALPHANUMERIC = "a-zA-Z0-9ａ-ｚＡ-Ｚ０-９";
+    private static final String CODE_CHARACTERS = CODE_ALPHANUMERIC + "_＿\\-－";
+    private static final String CODE_PERIOD = "[.．]";
     private static final Pattern IDENTIFIER = Pattern.compile(JAVA_START
             + "[a-z]+(?:[-_][a-z]+)*[-_]?\\d[a-z0-9]*(?:[._-][a-z0-9]+)*" + JAVA_END,
             Pattern.CASE_INSENSITIVE);
@@ -22,15 +25,23 @@ record TextSearch(String storagePattern, Pattern previewPattern) {
     record Range(int start, int end) {}
 
     static TextSearch exact(String phrase) {
-        boolean identifier = IDENTIFIER.matcher(phrase).matches();
-        String literal = escape(phrase);
-        String storage = identifier ? bounded(literal) : "(?i)" + literal;
-        String preview = identifier ? JAVA_START + Pattern.quote(phrase) + JAVA_END : Pattern.quote(phrase);
-        return new TextSearch(storage, Pattern.compile(preview, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
+        String code = asciiWidth(phrase);
+        if (IDENTIFIER.matcher(code).matches()) {
+            String literal = codePattern(code);
+            String preview = "(?<![" + CODE_CHARACTERS + "])" + literal
+                    + "(?![" + CODE_CHARACTERS + "]|" + CODE_PERIOD + "[" + CODE_ALPHANUMERIC + "])";
+            return new TextSearch(bounded(literal), Pattern.compile(preview));
+        }
+        return new TextSearch("(?i)" + escape(phrase),
+                Pattern.compile(Pattern.quote(phrase), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
+    }
+
+    static String canonicalCode(String text) {
+        return asciiWidth(text).toLowerCase(Locale.ROOT);
     }
 
     static Set<String> identifiers(String text) {
-        return IDENTIFIER.matcher(text).results().map(match -> match.group().toLowerCase(Locale.ROOT))
+        return IDENTIFIER.matcher(asciiWidth(text)).results().map(match -> match.group().toLowerCase(Locale.ROOT))
                 .collect(Collectors.toCollection(LinkedHashSet::new));
     }
 
@@ -41,8 +52,9 @@ record TextSearch(String storagePattern, Pattern previewPattern) {
     }
 
     static Set<String> titleCodes(String title) {
-        var codes = explicitCodes(title);
-        codes.addAll(explicitCodes(DOCUMENT_EXTENSION.matcher(title).replaceFirst("")));
+        String normalized = asciiWidth(title);
+        var codes = explicitCodes(normalized);
+        codes.addAll(explicitCodes(DOCUMENT_EXTENSION.matcher(normalized).replaceFirst("")));
         return codes;
     }
 
@@ -53,16 +65,22 @@ record TextSearch(String storagePattern, Pattern previewPattern) {
     }
 
     static String keepContextCodes(String text, Set<String> activeCodes) {
-        return IDENTIFIER.matcher(text).replaceAll(match -> {
-            String original = match.group();
-            String code = original.toLowerCase(Locale.ROOT);
-            return EXPLICIT_CODE.matcher(code).matches() && !activeCodes.contains(code)
-                    ? " " : Matcher.quoteReplacement(original);
-        });
+        // Width conversion preserves UTF-16 positions. Copy retained text from the original string.
+        var matches = IDENTIFIER.matcher(asciiWidth(text));
+        var filtered = new StringBuilder();
+        int offset = 0;
+        while (matches.find()) {
+            String code = matches.group().toLowerCase(Locale.ROOT);
+            if (EXPLICIT_CODE.matcher(code).matches() && !activeCodes.contains(code)) {
+                filtered.append(text, offset, matches.start()).append(' ');
+                offset = matches.end();
+            }
+        }
+        return offset == 0 ? text : filtered.append(text, offset, text.length()).toString();
     }
 
     static String anyCode(Collection<String> codes) {
-        String alternatives = codes.stream().map(TextSearch::escape).collect(Collectors.joining("|"));
+        String alternatives = codes.stream().map(TextSearch::codePattern).collect(Collectors.joining("|"));
         return bounded("(?:" + alternatives + ")");
     }
 
@@ -73,7 +91,36 @@ record TextSearch(String storagePattern, Pattern previewPattern) {
 
     private static String bounded(String pattern) {
         // Chroma's regex uses consuming boundaries. Java uses lookarounds to return highlight offsets.
-        return "(?i)(?:^|[^a-z0-9_-])" + pattern + "(?:$|\\.(?:$|[^a-z0-9])|[^.a-z0-9_-])";
+        return "(?:^|[^" + CODE_CHARACTERS + "])" + pattern + "(?:$|" + CODE_PERIOD
+                + "(?:$|[^" + CODE_ALPHANUMERIC + "])|[^" + CODE_CHARACTERS + ".．])";
+    }
+
+    private static String codePattern(String asciiCode) {
+        var pattern = new StringBuilder(asciiCode.length() * 6);
+        for (int index = 0; index < asciiCode.length(); index++) {
+            char lower = Character.toLowerCase(asciiCode.charAt(index));
+            pattern.append('[');
+            if (lower == '-') pattern.append('\\');
+            pattern.append(lower).append((char) (lower + WIDTH_OFFSET));
+            if (lower >= 'a' && lower <= 'z') {
+                char upper = Character.toUpperCase(lower);
+                pattern.append(upper).append((char) (upper + WIDTH_OFFSET));
+            }
+            pattern.append(']');
+        }
+        return pattern.toString();
+    }
+
+    private static String asciiWidth(String text) {
+        StringBuilder normalized = null;
+        for (int index = 0; index < text.length(); index++) {
+            char character = text.charAt(index);
+            if (character >= '！' && character <= '～') {
+                if (normalized == null) normalized = new StringBuilder(text);
+                normalized.setCharAt(index, (char) (character - WIDTH_OFFSET));
+            }
+        }
+        return normalized == null ? text : normalized.toString();
     }
 
     private static String escape(String text) {

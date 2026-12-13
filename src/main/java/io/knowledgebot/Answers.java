@@ -191,7 +191,7 @@ final class Answers {
 
     private Mono<Retrieval> retrieve(String workspace, QuestionContext context, List<String> documentIds, Mode mode) {
         var requestedCodes = context.requiredCodes();
-        if (mode == Mode.SEARCH && requestedCodes.contains(context.question().toLowerCase(Locale.ROOT))) {
+        if (mode == Mode.SEARCH && requestedCodes.contains(TextSearch.canonicalCode(context.question()))) {
             return lookupStableIndex(workspace, documentIds, "", () ->
                     searchCode(workspace, documentIds, context.question(), requestedCodes));
         }

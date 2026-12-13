@@ -194,10 +194,23 @@ class AnswersTest {
     }
 
     @Test
+    void aFullWidthStandaloneCodeStillBypassesTheEmbeddingModel() {
+        var documents = List.of("manual");
+        when(store.findText("github-101", documents, TextSearch.exact("p1").storagePattern(), 4)).thenReturn(List.of(
+                new ChromaStore.Match("manual", "手册", "故障", 0, 1, "🚨 Ｐ1 要在十分钟内确认。", Double.NaN)));
+
+        var result = inference.run(() -> events("Ｐ１", documents, Mode.SEARCH));
+
+        assertThat(result.get(1).data().toString()).contains("Ｐ1 要在十分钟内确认", "Range[start=3, end=5]");
+        assertThat(result.getLast().data().toString()).contains("outcome=matched");
+        verifyNoInteractions(embeddings, chat);
+    }
+
+    @Test
     void aCodeInTheHeadingCanBeReadDirectlyWithoutEitherModel() {
         var documents = List.of("manual");
         var key = new ChromaStore.PassageKey("manual", 1);
-        when(store.labels("github-101")).thenReturn(List.of(new ChromaStore.LabeledPassage(key, "手册", "P1 故障")));
+        when(store.labels("github-101", "manual")).thenReturn(List.of(new ChromaStore.LabeledPassage(key, "手册", "P1 故障")));
         when(store.passages("github-101", documents, List.of(key))).thenReturn(List.of(
                 new ChromaStore.Match("manual", "手册", "P1 故障", 0, 1, "十分钟内确认。", Double.NaN)));
 
@@ -213,7 +226,7 @@ class AnswersTest {
         var documents = List.of("manual");
         var key = new ChromaStore.PassageKey("manual", 1);
         when(embeddings.embed(anyString())).thenThrow(new IllegalStateException("provider unavailable"));
-        when(store.labels("github-101")).thenReturn(List.of(new ChromaStore.LabeledPassage(key, "OPS-286.txt", "")));
+        when(store.labels("github-101", "manual")).thenReturn(List.of(new ChromaStore.LabeledPassage(key, "OPS-286.txt", "")));
         when(store.passages("github-101", documents, List.of(key))).thenReturn(List.of(
                 new ChromaStore.Match("manual", "OPS-286.txt", "", 0, 1, "记录巡查结果。", Double.NaN)));
 
@@ -684,7 +697,8 @@ class AnswersTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"连续 5 分钟低于 2%", "连续 5 分钟达到 2%", "连续 5 分钟不超过 2%", "超过 2%"})
+    @ValueSource(strings = {"连续 5 分钟低于 2%", "连续 5 分钟达到 2%", "连续 5 分钟不超过 2%", "超过 2%",
+            "连续 5 分钟为 2%", "连续五分钟是百分之二"})
     void changingTheComparisonOnAPercentageReturnsTheOriginalExcerpt(String comparison) {
         retrievedMatch(0.25, "核心接口错误率连续 5 分钟超过 2% 时触发回滚。");
         when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
@@ -702,6 +716,15 @@ class AnswersTest {
                 "{\"answer\":\"错误率" + comparison + "时触发回滚。\",\"citations\":[1]}")));
         var result = events("何时触发回滚？", List.of("doc"), Mode.ANSWER);
         assertThat(result.getLast().data().toString()).contains("outcome=answered", "cited=[1]");
+    }
+
+    @Test
+    void namingAThresholdDoesNotAssertAnEqualityCondition() {
+        retrievedMatch(0.25, "核心接口错误率连续 5 分钟超过 2% 时触发回滚。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"错误率的回滚阈值为 2%。\",\"citations\":[1]}")));
+        assertThat(events("错误率的回滚阈值是多少？", List.of("doc"), Mode.ANSWER).getLast().data().toString())
+                .contains("outcome=answered", "cited=[1]");
     }
 
     @Test

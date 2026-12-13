@@ -245,6 +245,10 @@ class ChromaStoreTest {
             var outline = json.readTree(request.get());
             assertThat(outline.path("include")).isEqualTo(json.readTree("[\"metadatas\"]"));
             assertThat(outline.path("where")).isEqualTo(body.path("where"));
+            assertThat(store.labels("github-101", "doc")).extracting(label -> label.key().part()).containsExactly(13, 14, 25);
+            var labels = json.readTree(request.get());
+            assertThat(labels.path("limit").asInt()).isEqualTo(DocumentParser.MAX_CHUNKS);
+            assertThat(labels.path("where")).isEqualTo(body.path("where"));
         } finally {
             server.stop(0);
         }

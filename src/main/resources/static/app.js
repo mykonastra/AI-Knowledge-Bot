@@ -1177,15 +1177,19 @@ function turnLabel(turn, outcome, fallback) {
     }[outcome];
 }
 
+function restoreQuestion(turn) {
+    if (!ui.question.value.trim() && ui.mode.value === turn.mode && !state.previousQuestions.length) {
+        ui.question.value = turn.question;
+        setFollowup(turn.previousQuestions);
+    }
+}
+
 function refreshAfterScopeChange(turn) {
     if (state.documentIds.size === turn.documentIds.length && turn.documentIds.every(id => state.documentIds.has(id))) {
         state.selectionRequired = true;
         state.selectionNeedsList = true;
     }
-    if (!ui.question.value.trim() && ui.mode.value === turn.mode && !state.previousQuestions.length) {
-        ui.question.value = turn.question;
-        setFollowup(turn.previousQuestions);
-    }
+    restoreQuestion(turn);
     void loadDocuments();
 }
 
@@ -1272,6 +1276,7 @@ async function ask(question) {
         finishTurn(turn, 'failure', controller.signal.aborted ? `已停止${task}` : `${task}未完成`);
     } finally {
         if (state.active === run) {
+            if (!controller.signal.aborted && turn.status.dataset.outcome === 'failure') restoreQuestion(turn);
             state.active = null;
             updateComposer();
         }

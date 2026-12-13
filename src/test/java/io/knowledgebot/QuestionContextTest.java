@@ -22,4 +22,13 @@ class QuestionContextTest {
         assertThat(context.requiredCodes()).containsExactly("p2");
         assertThat(context.retrievalText()).contains("多", "确认？", "P2").doesNotContain("P1");
     }
+
+    @Test
+    void widthVariantsUseTheSameReferenceAndKeepTheOriginalContextText() {
+        var earlier = List.of("Ｐ１ 故障如何处理？", "ＥＲＲ－３０２ 的确认步骤？");
+        var context = QuestionContext.from("那 err-302 的时限？", earlier);
+        assertThat(context.requiredCodes()).containsExactly("err-302");
+        assertThat(context.retrievalText()).contains("ＥＲＲ－３０２", "确认步骤？").doesNotContain("Ｐ１");
+        assertThat(context.previousQuestions()).isEqualTo(earlier);
+    }
 }

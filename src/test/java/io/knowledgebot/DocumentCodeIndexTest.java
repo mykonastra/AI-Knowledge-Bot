@@ -21,7 +21,7 @@ import static org.mockito.Mockito.when;
 
 class DocumentCodeIndexTest {
     @Test
-    void concurrentHeadingLookupsShareTheMetadataReadAndKeepTheirOwnScope() throws Exception {
+    void selectedLookupsReuseTheInFlightWorkspaceReadAndKeepTheirOwnScope() throws Exception {
         var store = mock(ChromaStore.class);
         var index = new DocumentCodeIndex(store);
         String workspace = "github-101";
@@ -34,7 +34,7 @@ class DocumentCodeIndexTest {
             versionsRead.countDown();
             return "one";
         });
-        when(store.labels(workspace)).thenAnswer(invocation -> {
+        when(store.labels(workspace, null)).thenAnswer(invocation -> {
             started.countDown();
             assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
             return List.of(new ChromaStore.LabeledPassage(first, "first.md", "OPS-286"),
@@ -42,12 +42,12 @@ class DocumentCodeIndexTest {
         });
         var firstMatch = new ChromaStore.Match("first", "first.md", "OPS-286", 0, 1, "第一份。", Double.NaN);
         var secondMatch = new ChromaStore.Match("second", "second.md", "OPS-286", 0, 1, "第二份。", Double.NaN);
-        when(store.passages(workspace, List.of("first"), List.of(first))).thenReturn(List.of(firstMatch));
+        when(store.passages(workspace, List.of("first", "second"), List.of(first))).thenReturn(List.of(firstMatch));
         when(store.passages(workspace, List.of("second"), List.of(second))).thenReturn(List.of(secondMatch));
         when(store.indexVersion("github-202")).thenReturn("one");
         try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
             try {
-                var left = pool.submit(() -> index.find(workspace, List.of("first"), Set.of("ops-286"), 4));
+                var left = pool.submit(() -> index.find(workspace, List.of("first", "second"), Set.of("ops-286"), 1));
                 assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
                 var others = IntStream.range(0, 7).mapToObj(ignored ->
                         pool.submit(() -> index.find(workspace, List.of("second"), Set.of("ops-286"), 4))).toList();
@@ -63,7 +63,8 @@ class DocumentCodeIndexTest {
                 ready.countDown();
             }
         }
-        verify(store).labels(workspace);
+        verify(store).labels(workspace, null);
+        verify(store, never()).labels(workspace, "second");
     }
 
     @Test
@@ -74,7 +75,7 @@ class DocumentCodeIndexTest {
         var reading = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         when(store.indexVersion(workspace)).thenReturn("one");
-        when(store.labels(workspace)).thenAnswer(invocation -> {
+        when(store.labels(workspace, null)).thenAnswer(invocation -> {
             reading.countDown();
             assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
             return List.of();
@@ -91,7 +92,7 @@ class DocumentCodeIndexTest {
                 release.countDown();
             }
         }
-        verify(store).labels(workspace);
+        verify(store).labels(workspace, null);
     }
 
     @Test
@@ -100,13 +101,13 @@ class DocumentCodeIndexTest {
         var index = new DocumentCodeIndex(store);
         String workspace = "github-101";
         when(store.indexVersion(workspace)).thenReturn("one");
-        when(store.labels(workspace)).thenThrow(new IllegalStateException("Index temporarily unavailable"))
+        when(store.labels(workspace, null)).thenThrow(new IllegalStateException("Index temporarily unavailable"))
                 .thenReturn(List.of());
 
         assertThatThrownBy(() -> index.find(workspace, List.of(), Set.of("ops-286"), 4))
                 .isInstanceOf(IllegalStateException.class).hasMessage("Index temporarily unavailable");
         assertThat(index.find(workspace, List.of(), Set.of("ops-286"), 4)).isEmpty();
-        verify(store, times(2)).labels(workspace);
+        verify(store, times(2)).labels(workspace, null);
     }
 
     @Test
@@ -118,7 +119,7 @@ class DocumentCodeIndexTest {
         var heading = new ChromaStore.PassageKey("second", 1);
         var headingContinuation = new ChromaStore.PassageKey("second", 2);
         when(store.indexVersion(workspace)).thenReturn("one");
-        when(store.labels(workspace)).thenReturn(List.of(
+        when(store.labels(workspace, null)).thenReturn(List.of(
                 new ChromaStore.LabeledPassage(title, "OPS-286.TXT", ""),
                 new ChromaStore.LabeledPassage(heading, "other.md", "OPS-286 核对"),
                 new ChromaStore.LabeledPassage(headingContinuation, "other.md", "OPS-286 核对")));
@@ -130,15 +131,55 @@ class DocumentCodeIndexTest {
         assertThat(index.find(workspace, List.of(), Set.of("ops-286"), 4)).containsExactly(second, first);
         assertThat(index.find(workspace, List.of("first"), Set.of("ops-286"), 4)).containsExactly(first);
         assertThat(index.find(workspace, List.of("absent"), Set.of("ops-286"), 4)).isEmpty();
-        verify(store).labels(workspace);
+        verify(store).labels(workspace, null);
 
         when(store.indexVersion(workspace)).thenReturn("two");
-        when(store.labels(workspace)).thenReturn(List.of());
+        when(store.labels(workspace, null)).thenReturn(List.of());
         assertThat(index.find(workspace, List.of(), Set.of("ops-286"), 4)).isEmpty();
-        verify(store, times(2)).labels(workspace);
+        verify(store, times(2)).labels(workspace, null);
 
         when(store.indexVersion("github-202")).thenReturn("two");
         assertThat(index.find("github-202", List.of("first"), Set.of("ops-286"), 4)).isEmpty();
         verify(store, never()).passages(eq("github-202"), anyList(), anyList());
+    }
+
+    @Test
+    void concurrentColdSingleDocumentLookupsShareTheSmallSnapshotUntilTheRevisionChanges() throws Exception {
+        var store = mock(ChromaStore.class);
+        var index = new DocumentCodeIndex(store);
+        String workspace = "github-101";
+        var reading = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var key = new ChromaStore.PassageKey("manual", 2);
+        var match = new ChromaStore.Match("manual", "规程.md", "ＯＰＳ－２８６", 0, 2, "正文。", Double.NaN);
+        var selected = List.of("manual");
+        var codes = Set.of("ops-286");
+        when(store.indexVersion(workspace)).thenReturn("one");
+        when(store.labels(workspace, "manual")).thenAnswer(invocation -> {
+            reading.countDown();
+            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            return List.of(new ChromaStore.LabeledPassage(key, match.title(), match.section()));
+        });
+        when(store.passages(workspace, selected, List.of(key))).thenReturn(List.of(match));
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            try {
+                var first = pool.submit(() -> index.find(workspace, selected, codes, 4));
+                assertThat(reading.await(5, TimeUnit.SECONDS)).isTrue();
+                var next = pool.submit(() -> index.find(workspace, selected, codes, 4));
+                release.countDown();
+                assertThat(first.get(5, TimeUnit.SECONDS)).containsExactly(match);
+                assertThat(next.get(5, TimeUnit.SECONDS)).containsExactly(match);
+            } finally {
+                release.countDown();
+            }
+        }
+        assertThat(index.find(workspace, selected, codes, 4)).containsExactly(match);
+        verify(store).labels(workspace, "manual");
+        verify(store, never()).labels(workspace, null);
+
+        when(store.indexVersion(workspace)).thenReturn("two");
+        when(store.labels(workspace, "manual")).thenReturn(List.of());
+        assertThat(index.find(workspace, selected, codes, 4)).isEmpty();
+        verify(store, times(2)).labels(workspace, "manual");
     }
 }

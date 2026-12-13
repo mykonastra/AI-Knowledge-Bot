@@ -18,8 +18,10 @@ import org.springframework.stereotype.Component;
 @Component
 final class DocumentCodeIndex {
     private static final int MAX_WORKSPACES = 8;
+    private static final int MAX_DOCUMENTS = 16;
     private static final int MAX_CONCURRENT_LOADS = 8;
-    private final LinkedHashMap<String, Snapshot> snapshots = new LinkedHashMap<>(16, 0.75f, true);
+    private final LinkedHashMap<String, Snapshot> workspaceSnapshots = new LinkedHashMap<>(16, 0.75f, true);
+    private final LinkedHashMap<Scope, Snapshot> documentSnapshots = new LinkedHashMap<>(16, 0.75f, true);
     private final Map<Revision, CompletableFuture<Snapshot>> loading = new HashMap<>();
     private final ChromaStore store;
 
@@ -28,7 +30,8 @@ final class DocumentCodeIndex {
     }
 
     List<ChromaStore.Match> find(String workspace, List<String> documentIds, Set<String> codes, int limit) {
-        var labels = snapshot(workspace).labels();
+        var selected = new Scope(workspace, documentIds.size() == 1 ? documentIds.getFirst() : null);
+        var labels = snapshot(selected).labels();
         var selection = Set.copyOf(documentIds);
         var eligible = codes.stream().map(code -> labels.getOrDefault(code, List.of()).stream()
                 .filter(key -> selection.isEmpty() || selection.contains(key.documentId())).limit(limit).toList()).toList();
@@ -38,16 +41,28 @@ final class DocumentCodeIndex {
         return keys.isEmpty() ? List.of() : store.passages(workspace, documentIds, keys);
     }
 
-    private Snapshot snapshot(String workspace) {
-        var revision = new Revision(workspace, store.indexVersion(workspace));
+    private Snapshot snapshot(Scope selected) {
+        String workspace = selected.workspace();
+        String version = store.indexVersion(workspace);
+        var wholeWorkspace = new Revision(new Scope(workspace, null), version);
         CompletableFuture<Snapshot> task;
-        synchronized (snapshots) {
-            var cached = snapshots.get(workspace);
-            if (cached != null && cached.version().equals(revision.version())) {
+        synchronized (workspaceSnapshots) {
+            var cached = workspaceSnapshots.get(workspace);
+            if (cached != null && cached.version().equals(version)) {
                 return cached;
             }
-            var active = loading.get(revision);
-            task = active != null && !active.isDone() ? active : startLoad(revision);
+            var active = loading.get(wholeWorkspace);
+            if (active != null && !active.isDone()) {
+                task = active;
+            } else {
+                var scoped = documentSnapshots.get(selected);
+                if (scoped != null && scoped.version().equals(version)) {
+                    return scoped;
+                }
+                var revision = new Revision(selected, version);
+                active = loading.get(revision);
+                task = active != null && !active.isDone() ? active : startLoad(revision);
+            }
         }
         try {
             return task.get();
@@ -73,7 +88,7 @@ final class DocumentCodeIndex {
         var task = CompletableFuture.supplyAsync(() -> loadSnapshot(revision), Thread::startVirtualThread);
         loading.put(revision, task);
         task.whenComplete((snapshot, failure) -> {
-            synchronized (snapshots) {
+            synchronized (workspaceSnapshots) {
                 loading.remove(revision, task);
             }
         });
@@ -81,18 +96,22 @@ final class DocumentCodeIndex {
     }
 
     private Snapshot loadSnapshot(Revision revision) {
-        String workspace = revision.workspace();
-        var snapshot = new Snapshot(revision.version(), index(store.labels(workspace)));
+        Scope scope = revision.scope();
+        String workspace = scope.workspace();
+        var snapshot = new Snapshot(revision.version(), index(store.labels(workspace, scope.documentId())));
         // Answers verifies the revision around the entire read, including the selected passage bodies.
-        synchronized (snapshots) {
+        synchronized (workspaceSnapshots) {
             if (revision.version().equals(store.indexVersion(workspace))) {
-                snapshots.put(workspace, snapshot);
-                if (snapshots.size() > MAX_WORKSPACES) {
-                    snapshots.pollFirstEntry();
-                }
+                if (scope.documentId() == null) remember(workspaceSnapshots, workspace, snapshot, MAX_WORKSPACES);
+                else remember(documentSnapshots, scope, snapshot, MAX_DOCUMENTS);
             }
         }
         return snapshot;
+    }
+
+    private <K> void remember(LinkedHashMap<K, Snapshot> snapshots, K key, Snapshot snapshot, int limit) {
+        snapshots.put(key, snapshot);
+        if (snapshots.size() > limit) snapshots.pollFirstEntry();
     }
 
     private Map<String, List<ChromaStore.PassageKey>> index(List<ChromaStore.LabeledPassage> passages) {
@@ -121,6 +140,7 @@ final class DocumentCodeIndex {
         }
     }
 
-    private record Revision(String workspace, String version) {}
+    private record Scope(String workspace, String documentId) {}
+    private record Revision(Scope scope, String version) {}
     private record Snapshot(String version, Map<String, List<ChromaStore.PassageKey>> labels) {}
 }

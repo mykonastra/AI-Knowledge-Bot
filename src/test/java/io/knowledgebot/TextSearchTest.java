@@ -1,5 +1,6 @@
 package io.knowledgebot;
 
+import java.util.List;
 import java.util.regex.Pattern;
 
 import org.junit.jupiter.api.Test;
@@ -28,5 +29,21 @@ class TextSearchTest {
     void explicitReferencesExcludeOrdinaryProductNamesAndKeepDottedVersions() {
         assertThat(TextSearch.explicitCodes("查 P10、OPS-SVC-302、v1.2.1 和 HTML5。"))
                 .containsExactly("p10", "ops-svc-302", "v1.2.1");
+    }
+
+    @Test
+    void fullWidthCodesMatchAcrossWidthsWithoutChangingOriginalOffsets() {
+        var query = TextSearch.exact("Ｐ１");
+        String text = "🚨 Ｐ１０、ＸP1、p1．２、Ｐ1。";
+        var match = query.firstIn(text);
+        assertThat(match).isNotNull();
+        assertThat(text.substring(match.start(), match.end())).isEqualTo("Ｐ1");
+        var storage = Pattern.compile(query.storagePattern());
+        assertThat(storage.matcher("Ｐ１０、ＸP1、p1．２").find()).isFalse();
+        assertThat(storage.matcher("请查 p1。").find()).isTrue();
+        assertThat(Pattern.compile(TextSearch.anyCode(List.of("err-302", "v1.2.1")))
+                .matcher("需检查 ＥＲＲ－３０２。").find()).isTrue();
+        assertThat(TextSearch.exact("v1.2.1").firstIn("ｖ１．２．１０")).isNull();
+        assertThat(TextSearch.titleCodes("ＥＲＲ－３０２．ＴＸＴ")).contains("err-302");
     }
 }
