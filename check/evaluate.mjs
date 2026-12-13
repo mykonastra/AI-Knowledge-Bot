@@ -23,6 +23,10 @@ const cases = [
         sections: ['P1 故障响应'], facts: [/(?:每(?:隔)?|间隔(?:为|是)?)[\s：:]*30\s*分钟/]
     },
     {
+        id: 'p1-postmortem-deadline', question: 'P1 事件恢复后，多久内完成复盘？', documents: ['incident'],
+        sections: ['复盘'], facts: [/(?:两|二|[2２])\s*个?\s*工作日(?:内|以内)/]
+    },
+    {
         id: 'handoff-time', question: '工作日几点进行值班交接？', documents: ['handoff'],
         sections: ['交接时间与内容'], facts: [/17[:：]30/]
     },

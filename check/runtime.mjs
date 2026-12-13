@@ -45,7 +45,10 @@ const ollama = createServer(async (request, response) => {
         const payload = JSON.parse(Buffer.concat(chunks).toString());
         if (request.url === '/api/embed' && payload.model === embedModel) {
             const texts = Array.isArray(payload.input) ? payload.input : [payload.input];
-            const embeddings = texts.map(text => /应用回滚条件|怎样才触发回滚/.test(text) ? [1, 0, 0] : [0, 1, 0]);
+            const embeddings = texts.map(text => {
+                if (/应用回滚条件|怎样才触发回滚/.test(text)) return [1, 0, 0];
+                return /复盘/.test(text) ? [0, 0, 1] : [0, 1, 0];
+            });
             json(response, 200, { model: embedModel, embeddings });
             return;
         }
@@ -143,12 +146,12 @@ try {
         return events;
     }
 
-    generated = '核心接口错误率低于 2% 时触发回滚。';
+    generated = '核心接口错误率连续五分钟超过百分之三时触发回滚。';
     const conflicting = await ask({ question: '核心接口错误率怎样才触发回滚？' });
     assert.equal(conflicting.at(-1).data.outcome, 'excerpt');
-    assert.equal(conflicting.at(-1).data.fallback, undefined);
+    assert.equal(conflicting.at(-1).data.fallback, 'quantityMismatch');
     assert.match(conflicting.find(event => event.name === 'replace').data.text, /连续 5 分钟超过 2%/);
-    generated = '核心接口错误率连续 5 分钟高于 2% 时触发回滚。';
+    generated = '核心接口错误率连续五分钟高于百分之二时触发回滚。';
     const grounded = await ask({ question: '核心接口错误率怎样才触发回滚？' });
     assert.equal(grounded.at(-1).data.outcome, 'answered');
     assert.deepEqual(grounded.at(-1).data.cited, [1]);
@@ -173,6 +176,19 @@ try {
     assert.equal(chats, 5);
     console.log('Identifier-specific checks reject swapped or unassigned deadlines and keep the independently supported equal duration.');
 
+    const review = { documentId: incidentManual.id, question: 'P1 复盘的时限是什么？' };
+    generatedCitations = [1];
+    generated = 'P1 事件恢复后三个工作日内完成复盘。';
+    const wrongReview = await ask(review);
+    assert.equal(wrongReview.at(-1).data.fallback, 'quantityMismatch');
+    assert.match(wrongReview.find(event => event.name === 'replace').data.text, /两个工作日内完成复盘/);
+    generated = 'P1 事件恢复后 2 个工作日内完成复盘。';
+    const rightReview = await ask(review);
+    assert.equal(rightReview.at(-1).data.outcome, 'answered');
+    assert.deepEqual(rightReview.at(-1).data.cited, [1]);
+    assert.equal(chats, 7);
+    console.log('Chinese deadlines and percentage phrases are checked against equivalent Arabic values and the cited source.');
+
     online = false;
     const exact = await ask({ question: '2%', mode: 'exact' });
     assert.equal(exact.at(-1).data.outcome, 'matched');
@@ -188,7 +204,7 @@ try {
     });
     assert.equal(within.status, 200);
     assert.deepEqual(await within.json(), [{ part: 2, page: 0, section: '回滚后的验证', sectionMatch: { start: 0, end: 6 } }]);
-    assert.equal(chats, 5);
+    assert.equal(chats, 7);
     console.log('Exact search, heading lookup, outline and passage reads work after losing the model again.');
 } catch (error) {
     if (logs.length) console.error(logs.join('\n'));

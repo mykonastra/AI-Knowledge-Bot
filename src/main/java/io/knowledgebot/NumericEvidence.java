@@ -12,21 +12,40 @@ import java.util.stream.Stream;
 final class NumericEvidence {
     private static final String DECIMAL = "[0-9]+(?:\\.[0-9]+)?";
     private static final String TIME_UNIT = "(?:工作日|分钟|小时|秒钟?|天|周|月|年)";
+    private static final String COUNT_UNIT = "(?:次|项|份|条|台|人|名|件|笔|页|步)";
     private static final String RATE = "[+-]?" + DECIMAL + "[%‰]";
+    private static final String THRESHOLD_VALUE = "(?:" + RATE + "|" + DECIMAL + "\\s*" + COUNT_UNIT + ")";
+    private static final String HAN_DIGITS = "零一二三四五六七八九";
+    private static final String HAN_NONZERO = "[一二两三四五六七八九]";
+    private static final String HAN_TENS = HAN_NONZERO + "十" + HAN_NONZERO + "?";
+    private static final String HAN_HUNDREDS = HAN_NONZERO + "百(?:" + HAN_TENS + "|[零〇]" + HAN_NONZERO + ")?";
+    private static final String HAN_THOUSANDS = HAN_NONZERO + "千(?:" + HAN_HUNDREDS
+            + "|[零〇](?:" + HAN_TENS + "|" + HAN_NONZERO + "))?";
+    private static final String HAN_NUMBER = "(?:" + HAN_THOUSANDS + "|" + HAN_HUNDREDS + "|"
+            + HAN_NONZERO + "?十" + HAN_NONZERO + "?|" + HAN_NONZERO + "|[零〇])(?:点[" + HAN_DIGITS + "〇]+)?";
+    private static final String HAN_NUMBER_CHARACTERS = HAN_DIGITS + "〇两十百千万亿点";
     private static final String SUSTAINED = "(?:连续|持续|维持|保持)\\s*("
             + DECIMAL + "\\s*(?:个\\s*)?" + TIME_UNIT + ")";
+    private static final Pattern HAN_QUANTITY = Pattern.compile(
+            "(?<![0-9第" + HAN_NUMBER_CHARACTERS + "])(" + HAN_NUMBER + ")"
+            + "(?=\\s*(?:(?:个\\s*)?" + TIME_UNIT + "|" + COUNT_UNIT + "))");
+    private static final Pattern SPOKEN_RATE = Pattern.compile(
+            "([百千])分之\\s*(" + HAN_NUMBER + "|" + DECIMAL + ")(?![0-9" + HAN_NUMBER_CHARACTERS + "%‰]|\\.[0-9])");
     private static final Pattern NUMBER = Pattern.compile("[0-9]+(?:[.:][0-9]+)*(?:[%‰])?");
     private static final Pattern TIME_QUANTITY = Pattern.compile(
             "(?<![0-9.:])(" + DECIMAL + ")\\s*(?:个\\s*)?(" + TIME_UNIT + ")");
+    private static final Pattern COUNT_QUANTITY = Pattern.compile(
+            "(?<![0-9.:第])(" + DECIMAL + ")\\s*(" + COUNT_UNIT + ")");
     private static final Pattern RECURRING_INTERVAL = Pattern.compile(
-            "(?:每(?:隔)?|间隔(?:为|是)?)\\s*(" + DECIMAL + ")\\s*(?:个\\s*)?(" + TIME_UNIT + ")");
+            "(?:每(?:隔)?|间隔(?:为|是)?)\\s*:?\\s*(" + DECIMAL + ")\\s*(?:个\\s*)?(" + TIME_UNIT + ")");
     private static final Pattern RELATIVE_TIMING = Pattern.compile(
-            "(" + DECIMAL + ")(?:个)?(工作日|分钟|小时|秒|天|周|月|年)(以内|以前|之前|以后|之后|内|前|后)");
-    private static final Pattern RATE_THRESHOLD = Pattern.compile(
+            "(" + DECIMAL + ")(?:个)?(" + TIME_UNIT + ")(以内|以前|之前|以后|之后|内|前|后)");
+    private static final Pattern THRESHOLD = Pattern.compile(
             "(?:" + SUSTAINED + "\\s*(?:(?:且|并且?)\\s*)?)?"
-            + "(?:(不超过|未超过|不得超过|不高于|不大于|至多|小于等于|不低于|不小于|不少于|至少|大于等于|"
-            + "未达到|达到|超过|高于|大于|低于|小于|少于|不足|等于|>=|<=|[><≥≤=])\\s*(" + RATE + ")"
-            + "|(?<![0-9.])(" + RATE + ")\\s*(及以上|或以上|及以下|或以下|以上|以下|以内))"
+            + "(?:(不超过|未超过|不得超过|不高于|不大于|至多|最多|小于等于|不低于|不小于|不少于|至少|大于等于|"
+            + "未达到|达到|超过|高于|大于|低于|小于|少于|不足|等于|>=|<=|[><≥≤=])"
+            + "\\s*(?:(?:重试|尝试|保留|收录|上传)\\s*)?(" + THRESHOLD_VALUE + ")"
+            + "|(?<![0-9.])(" + THRESHOLD_VALUE + ")\\s*(及以上|或以上|及以下|或以下|以上|以下|以内))"
             + "(?:\\s*(?:(?:且|并且?)\\s*)?" + SUSTAINED + ")?");
     private static final Pattern GROUPING_COMMA = Pattern.compile("(?<=[0-9]),(?=[0-9]{3}(?:[^0-9]|$))");
     private static final Pattern NUMERIC_SEPARATOR = Pattern.compile("(?<=[0-9])\\h*([:.])\\h*(?=[0-9])");
@@ -40,7 +59,9 @@ final class NumericEvidence {
         var sources = excerpts.stream().map(NumericEvidence::normalize).toList();
         return unsupported(draft, sources, text -> NUMBER.matcher(text).results().map(MatchResult::group))
                 || unsupported(draft, sources, NumericEvidence::timeQuantities)
-                || unsupported(draft, sources, NumericEvidence::rateThresholds)
+                || unsupported(draft, sources, NumericEvidence::countQuantities)
+                || unsupported(draft, sources, NumericEvidence::thresholds)
+                || unsupported(draft, sources, text -> readTimeQuantities(RECURRING_INTERVAL, text))
                 || dropsRecurringInterval(draft, sources)
                 || reversesRelativeTiming(draft, sources);
     }
@@ -66,26 +87,35 @@ final class NumericEvidence {
         return match.group(1) + match.group(2).replace("秒钟", "秒");
     }
 
+    private static Stream<String> countQuantities(String text) {
+        return COUNT_QUANTITY.matcher(text).results()
+                .map(match -> countUnit(match.group(1) + match.group(2)));
+    }
+
+    private static String countUnit(String amount) {
+        return amount.endsWith("名") ? amount.substring(0, amount.length() - 1) + "人" : amount;
+    }
+
     private static Stream<String> nonRecurringQuantities(String text) {
         var recurring = RECURRING_INTERVAL.matcher(text).results().map(match -> match.start(1)).collect(Collectors.toSet());
         return TIME_QUANTITY.matcher(text).results()
                 .filter(match -> !recurring.contains(match.start(1))).map(NumericEvidence::timeQuantity);
     }
 
-    private static Stream<RateThreshold> rateThresholds(String text) {
-        return RATE_THRESHOLD.matcher(text).results().map(match -> {
+    private static Stream<Threshold> thresholds(String text) {
+        return THRESHOLD.matcher(text).results().map(match -> {
             String leadingRelation = match.group(2);
             String duration = match.group(1) != null ? match.group(1) : match.group(6);
-            String rate = leadingRelation == null ? match.group(4) : match.group(3);
+            String value = leadingRelation == null ? match.group(4) : match.group(3);
             Relation relation = relation(leadingRelation == null ? match.group(5) : leadingRelation);
-            return new RateThreshold(rate, relation, duration == null ? ""
+            return new Threshold(countUnit(compact(value)), relation, duration == null ? ""
                     : compact(duration).replace("个", "").replace("秒钟", "秒"));
         });
     }
 
     private static Relation relation(String wording) {
         return switch (wording) {
-            case "不超过", "未超过", "不得超过", "不高于", "不大于", "至多", "小于等于", "<=", "≤",
+            case "不超过", "未超过", "不得超过", "不高于", "不大于", "至多", "最多", "小于等于", "<=", "≤",
                     "以下", "及以下", "或以下", "以内" -> Relation.AT_MOST;
             case "不低于", "不小于", "不少于", "至少", "大于等于", "达到", ">=", "≥",
                     "以上", "及以上", "或以上" -> Relation.AT_LEAST;
@@ -99,9 +129,55 @@ final class NumericEvidence {
     private static String normalize(String text) {
         String normalized = Normalizer.normalize(text, Normalizer.Form.NFKC);
         normalized = TextSearch.keepContextCodes(normalized, Set.of());
+        normalized = SPOKEN_RATE.matcher(normalized).replaceAll(match -> {
+            String value = match.group(2);
+            if (!Character.isDigit(value.charAt(0))) {
+                value = hanNumber(value);
+            }
+            return value + (match.group(1).equals("百") ? "%" : "‰");
+        });
+        normalized = HAN_QUANTITY.matcher(normalized).replaceAll(match -> hanNumber(match.group(1)));
         normalized = GROUPING_COMMA.matcher(normalized).replaceAll("");
         normalized = NUMERIC_SEPARATOR.matcher(normalized).replaceAll("$1");
         return RATE_SPACE.matcher(normalized).replaceAll("$1");
+    }
+
+    private static String hanNumber(String number) {
+        int point = number.indexOf('点');
+        int end = point < 0 ? number.length() : point;
+        int integer = 0;
+        int digit = 0;
+        for (int index = 0; index < end; index++) {
+            char character = number.charAt(index);
+            int place = switch (character) {
+                case '十' -> 10;
+                case '百' -> 100;
+                case '千' -> 1000;
+                default -> 0;
+            };
+            if (place == 0) {
+                digit = hanDigit(character);
+            } else {
+                integer += (index == 0 ? 1 : digit) * place;
+                digit = 0;
+            }
+        }
+        StringBuilder decimal = new StringBuilder().append(integer + digit);
+        if (point >= 0) {
+            decimal.append('.');
+            for (int index = point + 1; index < number.length(); index++) {
+                decimal.append(hanDigit(number.charAt(index)));
+            }
+        }
+        return decimal.toString();
+    }
+
+    private static int hanDigit(char digit) {
+        return switch (digit) {
+            case '〇' -> 0;
+            case '两' -> 2;
+            default -> HAN_DIGITS.indexOf(digit);
+        };
     }
 
     private static String compact(String text) {
@@ -132,10 +208,10 @@ final class NumericEvidence {
 
     private static Stream<RelativeTiming> relativeTimings(String text) {
         return RELATIVE_TIMING.matcher(compact(text)).results().map(match ->
-                new RelativeTiming(match.group(1) + match.group(2), !match.group(3).endsWith("后")));
+                new RelativeTiming(timeQuantity(match), !match.group(3).endsWith("后")));
     }
 
     private enum Relation { BELOW, AT_MOST, EQUAL, AT_LEAST, ABOVE }
-    private record RateThreshold(String rate, Relation relation, String duration) {}
+    private record Threshold(String amount, Relation relation, String duration) {}
     private record RelativeTiming(String duration, boolean before) {}
 }

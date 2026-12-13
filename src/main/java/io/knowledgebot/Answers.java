@@ -453,12 +453,14 @@ final class Answers {
                 .collect(Collectors.toSet());
         if (!supportedCodes.containsAll(requestedCodes)) {
             return originalExcerpts(sources.stream().filter(source ->
-                    sourceCodes(source).stream().anyMatch(requestedCodes::contains)).toList());
+                    sourceCodes(source).stream().anyMatch(requestedCodes::contains)).toList(), "citationMismatch");
         }
-        if (!supportedCodes.containsAll(TextSearch.explicitCodes(answer))
-                || NumericEvidence.conflicts(answer, supportingSources.stream().map(Source::excerpt).toList())
+        if (!supportedCodes.containsAll(TextSearch.explicitCodes(answer))) {
+            return originalExcerpts(supportingSources, "citationMismatch");
+        }
+        if (NumericEvidence.conflicts(answer, supportingSources.stream().map(Source::excerpt).toList())
                 || CodeEvidence.conflicts(answer, requestedCodes, supportingSources)) {
-            return originalExcerpts(supportingSources);
+            return originalExcerpts(supportingSources, "quantityMismatch");
         }
         StringBuilder rendered = new StringBuilder(answer);
         cited.forEach(number -> rendered.append('[').append(number).append(']'));
@@ -469,16 +471,11 @@ final class Answers {
         return TextSearch.passageCodes(source.title(), source.section(), source.excerpt());
     }
 
-    private Flux<ServerSentEvent<Object>> originalExcerpts(List<Source> supportingSources) {
-        return originalExcerpts(supportingSources, null);
-    }
-
     private Flux<ServerSentEvent<Object>> originalExcerpts(List<Source> supportingSources, String fallback) {
         String excerpts = supportingSources.stream().map(source -> excerptWithLabel(source) + "[" + source.number() + "]")
                 .collect(Collectors.joining("\n\n"));
         Set<Integer> cited = supportingSources.stream().map(Source::number).collect(Collectors.toCollection(LinkedHashSet::new));
-        var completion = fallback == null ? done("excerpt", cited)
-                : event("done", Map.of("outcome", "excerpt", "cited", cited, "fallback", fallback));
+        var completion = event("done", Map.of("outcome", "excerpt", "cited", cited, "fallback", fallback));
         return Flux.just(event("replace", Map.of("text", excerpts)), completion);
     }
 

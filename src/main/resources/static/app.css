@@ -99,7 +99,7 @@ label.document-select { cursor: pointer; }
 .upload-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 8px 0; }
 .upload-actions .button { color: var(--blue); }
 
-.chat { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; background: var(--paper); min-width: 0; min-height: 0; }
+.chat { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; background: var(--paper); min-width: 0; min-height: 0; }
 .chat-heading { padding: 11px clamp(18px, 3vw, 44px); min-height: 55px; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .chat-scope { display: flex; min-width: 0; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; }
 #active-scope { color: var(--ink); font-weight: 700; white-space: nowrap; }

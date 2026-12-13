@@ -6,15 +6,21 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 
 @Component
 final class DocumentCodeIndex {
     private static final int MAX_WORKSPACES = 8;
+    private static final int MAX_CONCURRENT_LOADS = 8;
     private final LinkedHashMap<String, Snapshot> snapshots = new LinkedHashMap<>(16, 0.75f, true);
+    private final Map<Revision, CompletableFuture<Snapshot>> loading = new HashMap<>();
     private final ChromaStore store;
 
     DocumentCodeIndex(ChromaStore store) {
@@ -33,17 +39,53 @@ final class DocumentCodeIndex {
     }
 
     private Snapshot snapshot(String workspace) {
-        String version = store.indexVersion(workspace);
+        var revision = new Revision(workspace, store.indexVersion(workspace));
+        CompletableFuture<Snapshot> task;
         synchronized (snapshots) {
             var cached = snapshots.get(workspace);
-            if (cached != null && cached.version().equals(version)) {
+            if (cached != null && cached.version().equals(revision.version())) {
                 return cached;
             }
+            var active = loading.get(revision);
+            task = active != null && !active.isDone() ? active : startLoad(revision);
         }
-        var snapshot = new Snapshot(version, index(store.labels(workspace)));
-        // Answers verifies the revision around the entire read, including the selected passage bodies.
-        if (version.equals(store.indexVersion(workspace))) {
+        try {
+            return task.get();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new CancellationException("Document label lookup was interrupted");
+        } catch (ExecutionException failure) {
+            if (failure.getCause() instanceof RuntimeException problem) {
+                throw problem;
+            }
+            if (failure.getCause() instanceof Error error) {
+                throw error;
+            }
+            throw new IllegalStateException("Could not load document labels", failure.getCause());
+        }
+    }
+
+    private CompletableFuture<Snapshot> startLoad(Revision revision) {
+        if (!loading.containsKey(revision) && loading.size() >= MAX_CONCURRENT_LOADS) {
+            throw new ApiProblem(HttpStatus.TOO_MANY_REQUESTS, "正在读取多份文档目录，请稍后重试。");
+        }
+        // The storage read can serve other subscribers after the first request is cancelled.
+        var task = CompletableFuture.supplyAsync(() -> loadSnapshot(revision), Thread::startVirtualThread);
+        loading.put(revision, task);
+        task.whenComplete((snapshot, failure) -> {
             synchronized (snapshots) {
+                loading.remove(revision, task);
+            }
+        });
+        return task;
+    }
+
+    private Snapshot loadSnapshot(Revision revision) {
+        String workspace = revision.workspace();
+        var snapshot = new Snapshot(revision.version(), index(store.labels(workspace)));
+        // Answers verifies the revision around the entire read, including the selected passage bodies.
+        synchronized (snapshots) {
+            if (revision.version().equals(store.indexVersion(workspace))) {
                 snapshots.put(workspace, snapshot);
                 if (snapshots.size() > MAX_WORKSPACES) {
                     snapshots.pollFirstEntry();
@@ -79,5 +121,6 @@ final class DocumentCodeIndex {
         }
     }
 
+    private record Revision(String workspace, String version) {}
     private record Snapshot(String version, Map<String, List<ChromaStore.PassageKey>> labels) {}
 }

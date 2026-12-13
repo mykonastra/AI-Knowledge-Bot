@@ -530,6 +530,71 @@ class AnswersTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"三个工作日", "3 个工作日", "两小时"})
+    void rejectsChangedChineseDeadlines(String deadline) {
+        retrievedMatch(0.25, "事件恢复后两个工作日内完成复盘。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"恢复后" + deadline + "内完成复盘。\",\"citations\":[1]}")));
+
+        var result = events("复盘什么时候完成？", List.of("doc"), Mode.ANSWER);
+
+        assertThat(result.getLast().data().toString()).contains("outcome=excerpt", "cited=[1]", "fallback=quantityMismatch");
+        assertThat(result.get(result.size() - 2).data().toString()).contains("两个工作日内");
+    }
+
+    @Test
+    void acceptsEquivalentArabicAndChineseDeadlines() {
+        retrievedMatch(0.25, "事件恢复后两个工作日内完成复盘。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"恢复后２个工作日内完成复盘。\",\"citations\":[1]}")));
+
+        assertThat(events("复盘什么时候完成？", List.of("doc"), Mode.ANSWER).getLast().data().toString())
+                .contains("outcome=answered", "cited=[1]");
+    }
+
+    @Test
+    void anAddedRecurringIntervalFallsBackToTheOneTimeDeadline() {
+        retrievedMatch(0.25, "告警发出后 10 分钟内确认一次。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"每 10 分钟确认一次。\",\"citations\":[1]}")));
+
+        assertThat(events().getLast().data().toString()).contains("outcome=excerpt", "cited=[1]");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"允许至少重试三次。", "只允许重试超过 3 次。", "最多重试三项。"})
+    void rejectsChangedRetryConditions(String answer) {
+        retrievedMatch(0.25, "连接失败时最多重试三次。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"" + answer + "\",\"citations\":[1]}")));
+
+        assertThat(events("失败时允许重试几次？", List.of("doc"), Mode.ANSWER).getLast().data().toString())
+                .contains("outcome=excerpt", "cited=[1]");
+    }
+
+    @Test
+    void acceptsAnEquivalentRetryLimit() {
+        retrievedMatch(0.25, "连接失败时最多重试二十三次。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"重试次数不超过 23 次。\",\"citations\":[1]}")));
+
+        assertThat(events("失败时允许重试几次？", List.of("doc"), Mode.ANSWER).getLast().data().toString())
+                .contains("outcome=answered", "cited=[1]");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"超过百分之二点四", "不超过百分之二点五", "超过百分之二点五"})
+    void verifiesChineseDecimalPercentagesAndTheirComparison(String condition) {
+        retrievedMatch(0.25, "错误率连续 5 分钟超过 2.5% 时回滚。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"错误率连续五分钟" + condition + "时回滚。\",\"citations\":[1]}")));
+
+        String expected = condition.equals("超过百分之二点五") ? "answered" : "excerpt";
+        assertThat(events("何时回滚？", List.of("doc"), Mode.ANSWER).getLast().data().toString())
+                .contains("outcome=" + expected, "cited=[1]");
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"连续 5 分钟低于 2%", "连续 5 分钟达到 2%", "连续 5 分钟不超过 2%", "超过 2%"})
     void changingTheComparisonOnAPercentageReturnsTheOriginalExcerpt(String comparison) {
         retrievedMatch(0.25, "核心接口错误率连续 5 分钟超过 2% 时触发回滚。");

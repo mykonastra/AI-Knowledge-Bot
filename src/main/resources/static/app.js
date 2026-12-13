@@ -1134,6 +1134,8 @@ function turnLabel(turn, outcome, fallback) {
     }
     if (fallback === 'modelBusy') return '模型繁忙 · 原文摘录';
     if (fallback === 'generationUnavailable') return '生成暂不可用 · 原文摘录';
+    if (fallback === 'quantityMismatch') return '数值核对未通过 · 原文摘录';
+    if (fallback === 'citationMismatch') return '编号与引用不一致 · 原文摘录';
     return {
         answered: '回答完成', excerpt: '原文摘录', insufficient: turn.mode === 'answer' ? '资料不足' : '未找到原文',
         unverified: '引用校验未通过', matched: `命中 ${turn.sources.length} 段`
