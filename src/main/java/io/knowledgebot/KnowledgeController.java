@@ -122,9 +122,18 @@ final class KnowledgeController {
     @GetMapping(DOCUMENT_PATH)
     ResponseEntity<List<ChromaStore.IndexedDocument>> documents(@PathVariable String scope, Authentication authentication) {
         String workspace = access.workspace(scope, authentication);
-        var documents = library.list(workspace);
-        String version = ChromaStore.sha256(json.writeValueAsBytes(List.of(workspace, documents)));
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).eTag(version).body(documents);
+        return documentListing(workspace, library.list(workspace));
+    }
+
+    @GetMapping("/api/workspaces/private/library")
+    ResponseEntity<DocumentLibrary.Inventory> privateLibrary(Authentication authentication) {
+        String workspace = access.workspace("private", authentication);
+        return documentListing(workspace, library.inventory(workspace));
+    }
+
+    private <T> ResponseEntity<T> documentListing(String workspace, T listing) {
+        String version = ChromaStore.sha256(json.writeValueAsBytes(List.of(workspace, listing)));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).eTag(version).body(listing);
     }
 
     @GetMapping(DOCUMENT_PATH + "/{id}/content")

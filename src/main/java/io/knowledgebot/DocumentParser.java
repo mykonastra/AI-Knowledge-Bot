@@ -79,11 +79,11 @@ final class DocumentParser {
         return List.copyOf(passages);
     }
 
-    String extractionRevision(String title) {
+    List<String> extractionRevisions(String title) {
         return switch (extension(title)) {
-            case "md" -> MARKDOWN_REVISION;
-            case "docx" -> DocxText.EXTRACTION_REVISION;
-            default -> null;
+            case "md" -> List.of(MARKDOWN_REVISION);
+            case "docx" -> DocxText.EXTRACTION_REVISIONS;
+            default -> List.of();
         };
     }
 
@@ -152,17 +152,17 @@ final class DocumentParser {
             if (node instanceof Heading heading) {
                 var spans = heading.getSourceSpans();
                 var last = spans.getLast();
-                addMarkdownSection(passages, text.substring(bodyStart, spans.getFirst().getInputIndex()), section,
+                addSection(passages, text.substring(bodyStart, spans.getFirst().getInputIndex()), section,
                         level >= heading.getLevel());
                 section = clean(HEADING_TEXT.render(heading)).strip();
                 level = heading.getLevel();
                 bodyStart = last.getInputIndex() + last.getLength();
             }
         }
-        addMarkdownSection(passages, text.substring(bodyStart), section, true);
+        addSection(passages, text.substring(bodyStart), section, true);
     }
 
-    private void addMarkdownSection(List<Passage> passages, String body, String heading, boolean leaf) {
+    private void addSection(List<Passage> passages, String body, String heading, boolean leaf) {
         // Contentless parent headings name a group; contentless leaves can carry the whole instruction.
         String text = leaf && body.isBlank() ? heading : body;
         addPassages(passages, text, sectionLabel(heading), 0);
@@ -176,18 +176,20 @@ final class DocumentParser {
             throw invalid("无法读取 Word 正文，或正文超过 72,000 个字符。请检查 DOCX 文件并尝试拆分。");
         }
         String section = "";
+        int level = -1;
         var content = new StringBuilder();
         for (var block : blocks) {
             String text = clean(block.text());
-            if (block.heading()) {
-                addPassages(passages, content.toString(), section, 0);
+            if (block.headingLevel() >= 0) {
+                addSection(passages, content.toString(), section, level >= block.headingLevel());
                 content.setLength(0);
-                section = sectionLabel(text);
+                section = text;
+                level = block.headingLevel();
             } else {
                 content.append(text).append('\n');
             }
         }
-        addPassages(passages, content.toString(), section, 0);
+        addSection(passages, content.toString(), section, true);
     }
 
     private String sectionLabel(String text) {

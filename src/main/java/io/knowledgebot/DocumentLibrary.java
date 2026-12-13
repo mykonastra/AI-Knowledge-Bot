@@ -31,6 +31,8 @@ final class DocumentLibrary implements ApplicationRunner {
     private static final int EMBEDDING_BATCH_SIZE = 16;
     private static final int READER_PAGE_SIZE = 12;
     private static final int MAX_FIND_RESULTS_CACHED = 32;
+    private static final Comparator<ChromaStore.IndexedDocument> DOCUMENT_ORDER =
+            Comparator.comparing(ChromaStore.IndexedDocument::title).thenComparing(ChromaStore.IndexedDocument::id);
     private final DocumentParser parser;
     private final ChromaStore store;
     private final EmbeddingModel embeddings;
@@ -46,6 +48,7 @@ final class DocumentLibrary implements ApplicationRunner {
     record PassageHit(int part, int page, String section,
                       @JsonInclude(JsonInclude.Include.NON_NULL) TextSearch.Range sectionMatch,
                       @JsonInclude(JsonInclude.Include.NON_NULL) TextSearch.Range textMatch) {}
+    record Inventory(List<ChromaStore.IndexedDocument> active, List<ChromaStore.IndexedDocument> archived, int limit) {}
     private record FindKey(String location, String documentId, String phraseHash) {}
     private record FindResult(ChromaStore.IndexedDocument document, List<PassageHit> hits) {}
 
@@ -116,13 +119,22 @@ final class DocumentLibrary implements ApplicationRunner {
     }
 
     List<ChromaStore.IndexedDocument> list(String workspace) {
-        return store.documents(workspace, null, DOCUMENT_LIMIT).stream()
-                .sorted(Comparator.comparing(ChromaStore.IndexedDocument::title)
-                        .thenComparing(ChromaStore.IndexedDocument::id)).toList();
+        return store.documents(workspace, null, DOCUMENT_LIMIT).stream().sorted(DOCUMENT_ORDER).toList();
     }
 
     List<ChromaStore.IndexedDocument> archived(String workspace) {
         return list(archiveWorkspace(workspace));
+    }
+
+    Inventory inventory(String workspace) {
+        var active = new ArrayList<ChromaStore.IndexedDocument>();
+        var archived = new ArrayList<ChromaStore.IndexedDocument>();
+        for (var item : store.inventory(workspace, archiveWorkspace(workspace), DOCUMENT_LIMIT)) {
+            (workspace.equals(item.workspace()) ? active : archived).add(item.document());
+        }
+        active.sort(DOCUMENT_ORDER);
+        archived.sort(DOCUMENT_ORDER);
+        return new Inventory(List.copyOf(active), List.copyOf(archived), DOCUMENT_LIMIT);
     }
 
     ChromaStore.DocumentContent content(String workspace, String docId) {
@@ -216,17 +228,19 @@ final class DocumentLibrary implements ApplicationRunner {
     private ChromaStore.IndexedDocument add(String workspace, String originalName, byte[] bytes,
                                             boolean archived, boolean reextract) {
         String title = parser.title(originalName);
-        String revision = parser.extractionRevision(title);
-        if (reextract && revision == null) {
+        var revisions = parser.extractionRevisions(title);
+        if (reextract && revisions.isEmpty()) {
             throw new ApiProblem(HttpStatus.UNPROCESSABLE_ENTITY, "重新提取支持 Word DOCX 和 Markdown 文件。");
         }
         String identity = workspace + "\n" + title + "\n" + ChromaStore.sha256(bytes);
-        String legacyId = ChromaStore.sha256(identity.getBytes(StandardCharsets.UTF_8));
-        String docId = revision != null
-                ? ChromaStore.sha256((identity + "\n" + revision).getBytes(StandardCharsets.UTF_8))
-                : legacyId;
+        var ids = new ArrayList<String>(revisions.size() + 1);
+        for (String revision : revisions) {
+            ids.add(ChromaStore.sha256((identity + "\n" + revision).getBytes(StandardCharsets.UTF_8)));
+            if (reextract) break;
+        }
         // Ordinary retries find older imports. Re-extraction creates or reuses the current revision.
-        var ids = revision != null && !reextract ? List.of(docId, legacyId) : List.of(docId);
+        if (!reextract) ids.add(ChromaStore.sha256(identity.getBytes(StandardCharsets.UTF_8)));
+        String docId = ids.getFirst();
         String archive = archiveWorkspace(workspace);
         String target = archived ? archive : workspace;
         boolean uploadSlot = uploads.tryAcquire();

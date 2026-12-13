@@ -12,7 +12,7 @@ const ui = {
     reviewDocuments: byId('review-documents'), libraryToggle: byId('library-toggle'),
     uploadDestination: byId('upload-destination'), uploadArchived: byId('upload-archived'),
     uploadReextractChoice: byId('upload-reextract-choice'), uploadReextract: byId('upload-reextract'),
-    libraryStatus: byId('library-status'), reachability: byId('reachability'),
+    libraryStatus: byId('library-status'), libraryQuota: byId('library-quota'), reachability: byId('reachability'),
     filter: byId('document-filter'), uploadErrors: byId('upload-errors'),
     uploadActions: byId('upload-actions'), resumeUploads: byId('resume-uploads'), pauseUploads: byId('pause-uploads'),
     archivePanel: byId('document-archive'), archiveList: byId('archive-list'), archiveStatus: byId('archive-status'),
@@ -27,7 +27,8 @@ const ui = {
 const state = {
     session: null, scope: null, documentIds: new Set(), documents: [], turns: [], active: null,
     sourceTurn: null, reader: null, loading: false, writing: false, listVersion: 0, listTag: null,
-    selectionRequired: false, selectionNeedsList: false, previousQuestions: [], uploadBatch: null, archiveVersion: 0
+    selectionRequired: false, selectionNeedsList: false, previousQuestions: [], uploadBatch: null,
+    archivedDocuments: [], libraryLimit: null
 };
 const indexingDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' });
 const pendingPassageKey = 'kb.pending-passage';
@@ -222,10 +223,17 @@ function renderLibrary(redrawDocuments = true) {
         : !visibleScope() ? '登录后可访问私有文档。'
         : state.scope === 'demo' ? '示例资料为虚构的团队手册。'
         : '可批量上传 Markdown、TXT、Word DOCX 和 PDF，单份最多 6 MB。';
+    ui.libraryQuota.hidden = state.scope !== 'private' || state.libraryLimit === null;
+    ui.libraryQuota.textContent = ui.libraryQuota.hidden ? ''
+        : `已收录 ${state.documents.length + state.archivedDocuments.length} / ${state.libraryLimit} 份（含归档）`;
     ui.filter.hidden = state.documents.length < 2;
     byId('document-scope-hint').hidden = state.documents.length < 2;
-    if (redrawDocuments) renderDocuments();
-    else updateComposer();
+    if (redrawDocuments) {
+        renderDocuments();
+        ui.archiveList.replaceChildren(...state.archivedDocuments.map(doc => documentRow(doc, { archived: true })));
+        ui.archiveStatus.textContent = state.archivedDocuments.length ? ''
+            : state.libraryLimit === null ? '等待加载文档列表。' : '暂无归档文档。';
+    } else updateComposer();
     renderUploadErrors();
 }
 
@@ -329,35 +337,23 @@ function applyDocumentList(documents) {
 }
 
 function clearArchive() {
-    state.archiveVersion++;
+    state.archivedDocuments = [];
+    state.libraryLimit = null;
     ui.archivePanel.open = false;
     ui.archiveStatus.textContent = '';
     ui.archiveList.replaceChildren();
 }
 
-async function loadArchivedDocuments() {
-    if (state.scope !== 'private' || !state.session?.privateAccess || !ui.archivePanel.open) return true;
-    const version = ++state.archiveVersion;
-    ui.archiveStatus.dataset.error = 'false';
-    ui.archiveStatus.textContent = '正在读取归档…';
-    try {
-        const response = await requests(endpoint('documents/archived'));
-        const documents = await response.json();
-        if (version !== state.archiveVersion) return;
-        ui.archiveList.replaceChildren(...documents.map(doc => documentRow(doc, { archived: true })));
-        ui.archiveStatus.textContent = documents.length ? '' : '暂无归档文档。';
-        if (state.reader?.archived && !documents.some(doc => doc.id === state.reader.id)) closeReader();
-        return true;
-    } catch (error) {
-        if (version !== state.archiveVersion) return;
-        if (error.status === 401 || error.status === 403) {
-            ui.archiveList.replaceChildren();
-            if (state.reader?.archived) closeReader();
-        }
-        ui.archiveStatus.dataset.error = 'true';
-        ui.archiveStatus.textContent = error.message;
-        return false;
-    }
+function applyInventory(active, archived) {
+    applyDocumentList(active);
+    state.archivedDocuments = archived;
+    if (state.reader?.archived && !archived.some(doc => doc.id === state.reader.id)) closeReader();
+}
+
+function updateInventory(active, archived) {
+    state.listTag = null;
+    applyInventory(active, archived);
+    renderLibrary();
 }
 
 async function loadDocuments() {
@@ -371,8 +367,9 @@ async function loadDocuments() {
     renderLibrary(false);
     let redraw = false;
     try {
+        const isPrivate = state.scope === 'private';
         const tag = state.listTag;
-        const response = await requests(endpoint('documents'), {
+        const response = await requests(endpoint(isPrivate ? 'library' : 'documents'), {
             headers: tag ? { 'If-None-Match': tag } : {}, allowNotModified: Boolean(tag)
         });
         if (response.status === 304) {
@@ -383,7 +380,12 @@ async function loadDocuments() {
         const documents = await response.json();
         if (version !== state.listVersion) return false;
         state.listTag = response.headers.get('ETag');
-        applyDocumentList(documents);
+        if (isPrivate) {
+            state.libraryLimit = documents.limit;
+            applyInventory(documents.active, documents.archived);
+        } else {
+            applyDocumentList(documents);
+        }
         state.selectionNeedsList = false;
         redraw = true;
         return 'updated';
@@ -408,14 +410,6 @@ async function loadDocuments() {
             renderLibrary(redraw);
         }
     }
-}
-
-async function refreshDocumentLists() {
-    const scope = state.scope;
-    const result = await loadDocuments();
-    if (!result || state.scope !== scope) return false;
-    const archived = await loadArchivedDocuments();
-    return archived && state.scope === scope ? result : false;
 }
 
 function clearTurns() {
@@ -1290,7 +1284,7 @@ async function writeDocument(work) {
     updateComposer();
     try {
         const result = await work();
-        const refreshed = result.refresh === false || await refreshDocumentLists();
+        const refreshed = result.refresh === false || await loadDocuments();
         libraryMessage(refreshed ? result.message : result.message + '列表刷新失败，请点击刷新重试。', result.error || !refreshed);
     } catch (error) {
         libraryMessage(error.message, true);
@@ -1309,14 +1303,11 @@ async function changeArchive(doc, archived) {
         await requests(endpoint(`documents/${doc.id}/archive`), {
             method: archived ? 'PUT' : 'DELETE', headers: csrfHeaders()
         });
-        if (archived) {
-            state.listTag = null;
-            applyDocumentList(state.documents.filter(document => document.id !== doc.id));
-            clearTurns();
-            renderLibrary();
-        } else if (state.reader?.archived && state.reader.id === doc.id) {
-            closeReader();
-        }
+        const active = state.documents.filter(document => document.id !== doc.id);
+        const archive = state.archivedDocuments.filter(document => document.id !== doc.id);
+        (archived ? archive : active).push(doc);
+        if (archived) clearTurns();
+        updateInventory(active, archive);
         return { message: archived ? '文档已归档。' : '文档已恢复到检索范围。' };
     });
 }
@@ -1347,11 +1338,12 @@ function confirmReplacement() {
 async function replaceDocumentVersion(currentId, replacement) {
     await writeDocument(async () => {
         await requests(endpoint(`documents/${currentId}/replacement/${replacement.id}`), { method: 'PUT', headers: csrfHeaders() });
-        state.listTag = null;
+        const current = state.documents.find(doc => doc.id === currentId);
+        const archive = state.archivedDocuments.filter(doc => doc.id !== replacement.id && doc.id !== currentId);
+        if (current) archive.push(current);
         if (state.documentIds.delete(currentId)) state.documentIds.add(replacement.id);
-        applyDocumentList(state.documents.map(doc => doc.id === currentId ? replacement : doc));
         clearTurns();
-        renderLibrary();
+        updateInventory([...state.documents.filter(doc => doc.id !== currentId && doc.id !== replacement.id), replacement], archive);
         return { message: '版本已替换，原版本已归档。' };
     });
 }
@@ -1368,10 +1360,9 @@ function confirmDelete(doc) {
         if (dialog.returnValue === 'delete') {
             void writeDocument(async () => {
                 await requests(endpoint(`documents/${doc.id}`), { method: 'DELETE', headers: csrfHeaders() });
-                state.listTag = null;
-                applyDocumentList(state.documents.filter(document => document.id !== doc.id));
                 clearTurns();
-                renderLibrary();
+                updateInventory(state.documents.filter(document => document.id !== doc.id),
+                    state.archivedDocuments.filter(document => document.id !== doc.id));
                 return { message: '文档已从知识库删除。' };
             });
         }
@@ -1505,11 +1496,13 @@ ui.confirmRemaining.addEventListener('click', () => {
     renderSelection();
     ui.question.focus();
 });
-ui.archivePanel.addEventListener('toggle', () => void loadArchivedDocuments());
+ui.archivePanel.addEventListener('toggle', () => {
+    if (ui.archivePanel.open && !ui.refreshLibrary.disabled) void loadDocuments();
+});
 ui.refreshLibrary.addEventListener('click', async () => {
     if (ui.refreshLibrary.disabled) return;
     libraryMessage('');
-    const result = await refreshDocumentLists();
+    const result = await loadDocuments();
     if (result) libraryMessage(result === 'unchanged' ? '文档列表已是最新。' : '文档列表已刷新。');
 });
 byId('logout').addEventListener('click', async () => {

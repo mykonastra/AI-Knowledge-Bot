@@ -3,6 +3,7 @@ package io.knowledgebot;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -203,11 +204,13 @@ class DocumentLibraryTest {
         byte[] bytes = new byte[]{1, 3, 5};
         String identity = workspace + "\n" + title + "\n" + ChromaStore.sha256(bytes);
         String legacy = ChromaStore.sha256(identity.getBytes(StandardCharsets.UTF_8));
-        String current = ChromaStore.sha256((identity + "\n" + new DocumentParser().extractionRevision(title))
-                .getBytes(StandardCharsets.UTF_8));
+        var ids = new ArrayList<>(new DocumentParser().extractionRevisions(title).stream()
+                .map(revision -> ChromaStore.sha256((identity + "\n" + revision).getBytes(StandardCharsets.UTF_8))).toList());
+        String current = ids.getFirst();
+        ids.add(legacy);
         var old = new ChromaStore.IndexedDocument(legacy, title, 2, bytes.length, "then");
         var reextracted = new ChromaStore.IndexedDocument(current, title, 1, bytes.length, "now");
-        when(store.findDocuments(workspace, archive, List.of(current, legacy))).thenReturn(Map.of(
+        when(store.findDocuments(workspace, archive, ids)).thenReturn(Map.of(
                 legacy, new ChromaStore.LocatedDocument(workspace, old),
                 current, new ChromaStore.LocatedDocument(archive, reextracted)));
         when(store.findDocuments(workspace, archive, List.of(current))).thenReturn(
@@ -221,6 +224,25 @@ class DocumentLibraryTest {
                 .isInstanceOfSatisfying(ApiProblem.class, error -> assertThat(error.status()).isEqualTo(HttpStatus.CONFLICT));
         assertThatThrownBy(() -> library.reextractArchived(workspace, "手册.pdf", bytes))
                 .isInstanceOfSatisfying(ApiProblem.class, error -> assertThat(error.status()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY));
+        verifyNoInteractions(embeddings);
+        verify(store, never()).upsert(anyString(), any(), anyList(), anyList());
+    }
+
+    @Test
+    void ordinaryWordRetryReusesAnImportFromThePreviousParserRevision() {
+        String workspace = "github-101";
+        String archive = "archive/" + workspace;
+        String title = "手册.docx";
+        byte[] bytes = {1, 3, 5};
+        String identity = workspace + "\n" + title + "\n" + ChromaStore.sha256(bytes);
+        String legacy = ChromaStore.sha256(identity.getBytes(StandardCharsets.UTF_8));
+        String previous = ChromaStore.sha256((identity + "\ndocx-v2").getBytes(StandardCharsets.UTF_8));
+        String current = ChromaStore.sha256((identity + "\ndocx-v3").getBytes(StandardCharsets.UTF_8));
+        var existing = new ChromaStore.IndexedDocument(previous, title, 1, bytes.length, "then");
+        when(store.findDocuments(workspace, archive, List.of(current, previous, legacy)))
+                .thenReturn(Map.of(previous, new ChromaStore.LocatedDocument(workspace, existing)));
+
+        assertThat(library.add(workspace, title, bytes)).isEqualTo(existing);
         verifyNoInteractions(embeddings);
         verify(store, never()).upsert(anyString(), any(), anyList(), anyList());
     }

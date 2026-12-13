@@ -118,6 +118,45 @@ class ChromaStoreTest {
     }
 
     @Test
+    void inventoryUsesOneMetadataReadForBothLocationsAndRejectsForeignRows() throws IOException {
+        var reads = new CopyOnWriteArrayList<String>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            if (exchange.getRequestURI().getPath().endsWith("/collections")) {
+                json(exchange, 200, "{\"id\":\"" + OLD + "\"}");
+                return;
+            }
+            reads.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            json(exchange, 200, """
+                    {"metadatas":[{"workspace":"github-101","document_id":"active","part":1},
+                                  {"workspace":"archive/github-101","document_id":"old","part":1},
+                                  {"workspace":"github-101","document_id":"active","part":2},
+                                  {"workspace":"archive/github-202","document_id":"foreign","part":1}]}
+                    """);
+        });
+        server.start();
+        try {
+            URI endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            var settings = new KnowledgeSettings(endpoint, false, 0.51, endpoint,
+                    new KnowledgeSettings.OAuth(false, null, null, null));
+            var store = new ChromaStore(settings, "test-embeddings");
+
+            assertThat(store.inventory("github-101", "archive/github-101", 30))
+                    .extracting(item -> item.document().id()).containsExactly("active", "old");
+            assertThat(reads).hasSize(1);
+            var mapper = new ObjectMapper();
+            var body = mapper.readTree(reads.getFirst());
+            assertThat(body.path("where")).isEqualTo(mapper.readTree("""
+                    {"$and":[{"workspace":{"$in":["github-101","archive/github-101"]}},{"part":1}]}
+                    """));
+            assertThat(body.path("limit").asInt()).isEqualTo(30);
+            assertThat(body.path("include")).isEqualTo(mapper.readTree("[\"metadatas\"]"));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void readerRefreshesARestoredCollectionAndKeepsWorkspaceFiltering() throws IOException {
         var creates = new AtomicInteger();
         var filter = new AtomicReference<String>();

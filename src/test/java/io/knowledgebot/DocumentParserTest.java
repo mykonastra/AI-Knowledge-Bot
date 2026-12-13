@@ -152,6 +152,25 @@ class DocumentParserTest {
     }
 
     @Test
+    void wordIndexesHeadingOnlyLeafInstructionsWithTheirFullText() throws Exception {
+        String longHeading = "签".repeat(122) + " OPS-541 必须在两小时内复核";
+        var passages = parser.parse("应急处置.docx", docx("""
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body>
+                    <w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>应急处置</w:t></w:r></w:p>
+                    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>签署</w:t></w:r></w:p>
+                    <w:p><w:pPr><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>%s</w:t></w:r></w:p>
+                    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>告警须单独发给值班员</w:t></w:r></w:p>
+                  </w:body>
+                </w:document>
+                """.formatted(longHeading)));
+
+        assertThat(passages).containsExactly(
+                new DocumentParser.Passage(longHeading, "签".repeat(120), 0, 1),
+                new DocumentParser.Passage("告警须单独发给值班员", "告警须单独发给值班员", 0, 2));
+    }
+
+    @Test
     void wordImportsTheCurrentTableAndIgnoresTrackedDeletedRowsAndCells() throws Exception {
         var passages = parser.parse("确认时限.docx", docx("""
                 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">

@@ -25,6 +25,8 @@
 
 更新制度文件时，勾选 **上传至归档** 并上传同名新版。在 **已归档** 打开原文核对后，点击 **替换在用版本**。确认后新版进入检索范围，所选旧版同时归档。需要回滚时，打开归档的旧版并用同一操作替换当前版本。归档也可单独用于暂时移出检索范围。
 
+私有空间的文档列表显示已用额度，按在用和归档总数计。一次刷新会读取两类文档的同一份快照，归档、恢复和版本替换后的列表与额度一同更新。
+
 在 **仅搜原文** 中单独输入 `P1` 或 `ERR-302` 这类完整编号时，系统优先查正文索引并标出正文命中，再查小节标题和文件名。这条路径直接读取已有索引，模型离线时也能用。用自然语言检索多个编号时，结果会同时列出找到的片段和缺少依据的编号，导出文本也会保留这项信息。
 
 点击命中可打开原文所在页，阅读器会保留该处高亮。展开 **目录与文内查找** 可按小节或 PDF 原页码跳转，也可以在当前文档中查找编号、标题或原句。遇到暂时读取失败时，**重试读取** 会重新打开命中片段并恢复高亮。归档文档也可在阅读器中查找，适合替换在用版本前核对内容。已知段号时可用 **跳至片段**。
@@ -157,6 +159,15 @@ docker compose ps
 </details>
 
 <details>
+<summary>查看 Word 小节标题和私有空间额度</summary>
+
+![暂存的 Word 新版中，仅写在小节标题里的复核要求可在原文中定位，左侧同时显示收录份数和在用及归档列表](docs/images/word-heading-inventory.png)
+
+截图使用本地 Chroma、虚构手册和模拟登录账号。归档新版在替换在用版本前可预览。
+
+</details>
+
+<details>
 <summary>查看上传审阅与同名版本切换</summary>
 
 ![核对归档新版的 45 分钟时限后，选择要替换的在用版本](docs/images/document-replacement.png)
@@ -191,11 +202,11 @@ flowchart LR
 | 环节 | 实现 |
 | --- | --- |
 | 文档入库 | Markdown 按文档层标题切片，识别 `#` 和下划线式标题并保留代码块。无正文也无子标题的小节以标题作为原文。PDF 保留原页码，TXT 按文本切片，Word 读取正文、标题和表格文字。每份文档一次写入向量库。 [CommonMark 标题规则](https://spec.commonmark.org/0.31.2/#setext-headings) · [WordprocessingML 文档结构](https://learn.microsoft.com/en-us/office/open-xml/word/structure-of-a-wordprocessingml-document) |
-| Word 修订 | 流式提取 Word 主文档，保留在用文字并过滤修订中删除的表格行和单元格。已有 Word 文件可用同一原件生成归档候选，审阅后再切换到检索范围。 [Word 表格行修订](https://learn.microsoft.com/fil-ph/dotnet/api/documentformat.openxml.wordprocessing.deleted?view=openxml-2.12.1) · [Word 表格单元格修订](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.celldeletion?view=openxml-3.0.1) |
-| 归档与版本切换 | 文档可直接上传至当前账号的归档。替换同名文档时，应用在一次 Chroma 请求中更新两份文档的检索范围。原文、片段 ID 和向量随文档保留。切换完成后，当前空间旧的精确查找游标失效。跨多个索引查询的检索若遇到版本变化，会提示重试。 [Chroma 更新记录](https://docs.trychroma.com/reference/chroma-api/record/update-records) |
+| Word 提取 | 流式提取主文档，过滤修订中删除的行和单元格。通过内置标题样式与段落大纲层级确定小节，保留无正文的末级标题原文。已有 Word 文件可用原件生成归档候选，审阅后切换。 [Word 段落大纲层级](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.outlinelevel?view=openxml-3.0.1) · [Word 表格单元格修订](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.celldeletion?view=openxml-3.0.1) |
+| 归档与版本切换 | 私有空间在一次 Chroma 读取中获取在用与归档列表。文档可直接上传至归档，替换同名文档时在一次 Chroma 请求中更新两份文档的检索范围。原文、片段 ID 和向量随文档保留。切换后旧的精确查找游标失效。跨多个索引查询的检索若遇到版本变化，会提示重试。 [Chroma 更新记录](https://docs.trychroma.com/reference/chroma-api/record/update-records) |
 | 私有检索 | 服务端以 GitHub 数字用户 ID 确定空间，查询、列举、阅读与删除均带空间过滤。联合检索用文档 ID 限定范围，并复核 Chroma 返回的归属。私有请求遇到账号已切换或登录已过期的响应时，工作台重载会话并清除旧页面上的私有内容。公开样例空间只读。 [Chroma 元数据筛选](https://docs.trychroma.com/docs/querying-collections/metadata-filtering) |
 | 追问 | 用户选择承接的问答后，最多携带两个前文问题来补全省略的主题。当前问题明确指定编号时优先检索该编号。生成所引用的证据来自本轮检索。 |
-| 带依据的回答 | 语义检索使用余弦相似度筛选。指定编号时，从候选片段、正文索引和文档标题中补齐依据。数值校验包括时限、周期、百分比和次数上下限。对可识别的时钟窗口核对起止顺序、是否跨日和关联星期，对时钟截止时间核对前后方向。发现冲突时显示带引用的原文摘录及原因。 |
+| 带依据的回答 | 语义检索使用余弦相似度筛选。指定编号时，从候选片段、正文索引和文档标题中补齐依据。数值校验包括时限、周期、百分比和次数上下限，并核对可识别数值区间的有序端点及单位。时钟窗口还会核对跨日和关联星期。发现冲突时显示带引用的原文摘录及原因。 |
 | 原文检索 | 仅搜原文用嵌入模型处理自然语言线索，单独查询完整编号时直接查正文、小节标题与文件名。精确查找按 Chroma 片段内的连续正文匹配。嵌入模型暂不可用时，仍可按问题或前文中的完整编号核对范围内的文档。 [Chroma 全文检索](https://docs.trychroma.com/docs/querying-collections/full-text-search) |
 | 翻页与定位 | 逐一核对显式选择的文档仍可检索。精确查找的翻页请求必须沿用原文档范围和索引版本。已选文档移出时要重新确认范围，其余索引变更可从最新结果的第一页重查。阅读器通过片段 ID 读取指定位置所在的 12 段。 [Chroma 按 ID 读取](https://docs.trychroma.com/reference/chroma-api/record/get-records) |
 | 文档内导航 | 目录根据既有索引元数据聚合连续小节和 PDF 页码。文内查找仅检索当前文档的标题与正文，无需调用模型。重复使用同一查找词时会在核对文档仍可访问后复用命中位置。目标片段已显示时，浏览器直接定位。私有文档在另一会话归档或恢复后，翻页会继续读取同一 ID。 |
@@ -290,7 +301,7 @@ v1.6.0 将同一空间内并发到达、检索文本完全相同的冷缓存请�
 
 ```bash
 mvn -B -ntp verify
-node check/runtime.mjs target/ai-knowledge-bot-2.13.0.jar
+node check/runtime.mjs target/ai-knowledge-bot-2.14.0.jar
 node check/storage.mjs
 node check/smoke.mjs http://localhost:8080
 node check/evaluate.mjs http://localhost:8080
@@ -360,12 +371,15 @@ v2.13.0 使用实际 Chroma 和模拟 OAuth、Ollama 验证了归档与并发问
 
 用同一份合成的 180 段文档和同一个查找词对比 v2.12.0 与 v2.13.0。每版执行 8 次文内查找，结果一致，全文读取次数从 8 次降至 1 次。后 7 次查找的 Chroma 响应正文合计从 2,020,921 字节降至 2,828 字节。预热后把文档移出原范围，再查仍返回 `404`。
 
+v2.14.0 用真实 Chroma 复现了另一个会话在两次列表读取之间归档文件的情况。统一读取后的并发复测中，同一文件只出现一次。每版在同一份测试文档库执行 16 次完整刷新，返回的文档一致，Chroma 读取次数从 32 降至 16。模拟 OAuth 的 Word 迁移演练覆盖原文件重传去重、归档重新提取、审阅、版本替换、回滚及跨账号隔离。模拟生成把「1 至 5 次」改成「2 至 5 次」时返回原文，等值的中文写法通过校验。
+
 | 接口 | 用途 |
 | --- | --- |
 | `GET /readyz` | 应用已接收请求且 Chroma 可达时返回 200。Docker 和网关用它判断索引服务是否就绪 |
 | `GET /healthz` | 分别报告 `indexReady`、`modelsReady` 和 `demoReady`。三项均为真时返回 200，关闭演示时 `demoReady` 为真 |
 | `GET /api/session` | 获取空间、登录状态和 CSRF 信息 |
 | `GET /api/workspaces/{demo\|private}/documents` | 列出当前空间的文档，客户端可用响应的 `ETag` 发送 `If-None-Match` |
+| `GET /api/workspaces/private/library` | 返回当前账号同次读取的 `active`、`archived` 两份列表和合计额度 `limit`，支持 `ETag` 和 `If-None-Match` |
 | `GET /api/workspaces/{demo\|private}/documents/{id}/content` | 传入 `?part=55` 读取该片段所在页，省略 `part` 返回完整索引段落 |
 | `GET /api/workspaces/{demo\|private}/documents/{id}/outline` | 列出当前文档的小节或 PDF 页码，每项返回第一个片段 |
 | `POST /api/workspaces/{demo\|private}/documents/{id}/find` | 用 JSON 的 `phrase` 查找当前文档中匹配的小节或片段 |

@@ -24,6 +24,8 @@ final class NumericEvidence {
     private static final String HAN_NUMBER = "(?:" + HAN_THOUSANDS + "|" + HAN_HUNDREDS + "|"
             + HAN_NONZERO + "?十" + HAN_NONZERO + "?|" + HAN_NONZERO + "|[零〇])(?:点[" + HAN_DIGITS + "〇]+)?";
     private static final String HAN_NUMBER_CHARACTERS = HAN_DIGITS + "〇两十百千万亿点";
+    private static final String RANGE_NUMBER = "(?:" + DECIMAL + "|" + HAN_NUMBER + ")";
+    private static final String RANGE_UNIT = "(?:(?:个\\h*)?" + TIME_UNIT + "|" + COUNT_UNIT + "|[%‰])";
     private static final String SUSTAINED = "(?:连续|持续|维持|保持)\\s*("
             + DECIMAL + "\\s*(?:个\\s*)?" + TIME_UNIT + ")";
     private static final Pattern HAN_QUANTITY = Pattern.compile(
@@ -51,6 +53,9 @@ final class NumericEvidence {
     private static final Pattern NUMERIC_SEPARATOR = Pattern.compile("(?<=[0-9])\\h*([:.])\\h*(?=[0-9])");
     private static final Pattern RATE_SPACE = Pattern.compile("(?<=[0-9])\\h+([%‰])");
     private static final Pattern SPACES = Pattern.compile("\\s+");
+    private static final Pattern QUANTITY_RANGE = Pattern.compile("(?<![0-9.:+第" + HAN_NUMBER_CHARACTERS + "-])"
+            + "(" + RANGE_NUMBER + ")\\h*(" + RANGE_UNIT + ")?\\h*[-–—~〜至到]\\h*"
+            + "(" + RANGE_NUMBER + ")\\h*(" + RANGE_UNIT + ")");
 
     private NumericEvidence() {}
 
@@ -58,6 +63,7 @@ final class NumericEvidence {
         String draft = normalize(answer);
         var sources = excerpts.stream().map(NumericEvidence::normalize).toList();
         return unsupported(draft, sources, text -> NUMBER.matcher(text).results().map(MatchResult::group))
+                || unsupported(draft, sources, text -> QUANTITY_RANGE.matcher(text).results().map(MatchResult::group))
                 || unsupported(draft, sources, NumericEvidence::timeQuantities)
                 || unsupported(draft, sources, NumericEvidence::countQuantities)
                 || unsupported(draft, sources, NumericEvidence::thresholds)
@@ -140,7 +146,20 @@ final class NumericEvidence {
         normalized = HAN_QUANTITY.matcher(normalized).replaceAll(match -> hanNumber(match.group(1)));
         normalized = GROUPING_COMMA.matcher(normalized).replaceAll("");
         normalized = NUMERIC_SEPARATOR.matcher(normalized).replaceAll("$1");
-        return ScheduleEvidence.normalizeClockTimes(RATE_SPACE.matcher(normalized).replaceAll("$1"));
+        normalized = RATE_SPACE.matcher(normalized).replaceAll("$1");
+        normalized = QUANTITY_RANGE.matcher(normalized).replaceAll(NumericEvidence::normalizeRange);
+        return ScheduleEvidence.normalizeClockTimes(normalized);
+    }
+
+    private static String normalizeRange(MatchResult match) {
+        String endUnit = match.group(4);
+        String startUnit = match.group(2) == null ? endUnit : match.group(2);
+        return endpoint(match.group(1), startUnit) + "至" + endpoint(match.group(3), endUnit);
+    }
+
+    private static String endpoint(String value, String unit) {
+        String amount = Character.isDigit(value.charAt(0)) ? value : hanNumber(value);
+        return amount + countUnit(compact(unit).replace("个", "").replace("秒钟", "秒"));
     }
 
     private static String hanNumber(String number) {

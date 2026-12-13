@@ -82,9 +82,21 @@ final class ChromaStore {
     }
 
     int documentCount(String workspace, String archive, int limit) {
-        var workspaces = Map.of("workspace", Map.of("$in", List.of(workspace, archive)));
-        var filter = Map.of("$and", List.of(workspaces, Map.of("part", 1)));
-        return postToCollection("/get", Map.of("where", filter, "limit", limit, "include", List.of())).path("ids").size();
+        return postToCollection("/get", Map.of("where", inventoryScope(workspace, archive),
+                "limit", limit, "include", List.of())).path("ids").size();
+    }
+
+    List<LocatedDocument> inventory(String workspace, String archive, int limit) {
+        JsonNode rows = postToCollection("/get", Map.of("where", inventoryScope(workspace, archive),
+                "limit", limit, "include", List.of("metadatas")));
+        var documents = new ArrayList<LocatedDocument>();
+        for (JsonNode row : rows.path("metadatas")) {
+            String location = row.path("workspace").asText();
+            if ((workspace.equals(location) || archive.equals(location)) && row.path("part").asInt() == 1) {
+                documents.add(new LocatedDocument(location, indexedDocument(row)));
+            }
+        }
+        return documents;
     }
 
     boolean hasDocuments(String workspace, List<String> documentIds) {
@@ -319,6 +331,11 @@ final class ChromaStore {
             return Map.of("workspace", workspace);
         }
         return Map.of("$and", List.of(Map.of("workspace", workspace), Map.of("document_id", docId)));
+    }
+
+    private Map<String, Object> inventoryScope(String workspace, String archive) {
+        var workspaces = Map.of("workspace", Map.of("$in", List.of(workspace, archive)));
+        return Map.of("$and", List.of(workspaces, Map.of("part", 1)));
     }
 
     private Map<String, Object> searchScope(String workspace, List<String> documentIds) {

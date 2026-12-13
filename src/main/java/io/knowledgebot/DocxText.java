@@ -14,13 +14,14 @@ import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
 
 final class DocxText {
-    static final String EXTRACTION_REVISION = "docx-v2";
+    static final List<String> EXTRACTION_REVISIONS = List.of("docx-v3", "docx-v2");
+    private static final int BODY = -1;
     private static final int MAX_XML_BYTES = 8 * 1024 * 1024;
     private static final String WORD = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     private static final String WORD_STRICT = "http://purl.oclc.org/ooxml/wordprocessingml/main";
-    private static final Pattern HEADING_STYLE = Pattern.compile("heading[1-9]|title", Pattern.CASE_INSENSITIVE);
+    private static final Pattern HEADING_STYLE = Pattern.compile("heading([1-9])", Pattern.CASE_INSENSITIVE);
 
-    record Block(String text, boolean heading) {}
+    record Block(String text, int headingLevel) {}
 
     private DocxText() {}
 
@@ -82,7 +83,7 @@ final class DocxText {
             }
             Block block = switch (xml.getLocalName()) {
                 case "p" -> readParagraph(xml);
-                case "tr" -> new Block(readRow(xml), false);
+                case "tr" -> new Block(readRow(xml), BODY);
                 case "del", "moveFrom" -> {
                     skipRestOfElement(xml);
                     yield null;
@@ -103,11 +104,12 @@ final class DocxText {
 
     private static Block readParagraph(XMLStreamReader xml) throws XMLStreamException {
         var text = new StringBuilder();
-        boolean heading = false;
+        int styleLevel = BODY;
+        int outlineLevel = BODY;
         while (xml.hasNext()) {
             xml.next();
             if (xml.isEndElement() && wordElement(xml, "p")) {
-                return new Block(text.toString(), heading);
+                return new Block(text.toString(), styleLevel != BODY ? styleLevel : outlineLevel);
             }
             if (!xml.isStartElement() || !wordNamespace(xml)) {
                 continue;
@@ -118,11 +120,17 @@ final class DocxText {
                 case "br", "cr" -> text.append('\n');
                 case "pStyle" -> {
                     String style = xml.getAttributeValue(xml.getNamespaceURI(), "val");
-                    heading |= style != null && HEADING_STYLE.matcher(style).matches();
+                    if (style != null) {
+                        var match = HEADING_STYLE.matcher(style);
+                        if (match.matches()) styleLevel = Integer.parseInt(match.group(1));
+                        if (style.equalsIgnoreCase("title")) styleLevel = 0;
+                    }
                 }
                 case "outlineLvl" -> {
                     String level = xml.getAttributeValue(xml.getNamespaceURI(), "val");
-                    heading |= level != null && level.length() == 1 && "012345678".contains(level);
+                    if (level != null && level.length() == 1 && "012345678".contains(level)) {
+                        outlineLevel = level.charAt(0) - '0' + 1;
+                    }
                 }
                 case "drawing", "pict", "del", "moveFrom", "pPrChange" -> skipRestOfElement(xml);
                 default -> { }

@@ -641,6 +641,37 @@ class AnswersTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"2 至 5 次", "5 至 1 次", "1 至 2 次"})
+    void checksThatQuantityRangeEndpointsAppearTogetherInTheEvidence(String range) {
+        retrievedMatch(0.25, "每批允许重试 1 至 5 次。失败后安排 2 次人工复核。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"每批允许重试 " + range + "。\",\"citations\":[1]}")));
+
+        var result = events("每批的重试次数范围是什么？", List.of("doc"), Mode.ANSWER);
+
+        assertThat(result.getLast().data().toString()).contains("outcome=excerpt", "fallback=quantityMismatch");
+        assertThat(result.get(result.size() - 2).data().toString()).contains("允许重试 1 至 5 次");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"一至五次", "1次～5次", "1—5 次"})
+    void acceptsEquivalentQuantityRanges(String range) {
+        retrievedMatch(0.25, "每批允许重试 1 至 5 次。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"每批允许重试 " + range + "。\",\"citations\":[1]}")));
+
+        assertThat(events("每批的重试次数范围是什么？", List.of("doc"), Mode.ANSWER).getLast().data().toString())
+                .contains("outcome=answered", "cited=[1]");
+    }
+
+    @Test
+    void quantityRangesRetainUnitsAcrossChineseAndArabicNotation() {
+        var excerpts = List.of("测试持续二秒钟到五秒钟，观察错误率百分之一至 5%。另一项记录为 2%。");
+        assertThat(NumericEvidence.conflicts("测试持续２至５秒，观察错误率 1%～5%。", excerpts)).isFalse();
+        assertThat(NumericEvidence.conflicts("观察错误率 2% 至 5%。", excerpts)).isTrue();
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"超过百分之二点四", "不超过百分之二点五", "超过百分之二点五"})
     void verifiesChineseDecimalPercentagesAndTheirComparison(String condition) {
         retrievedMatch(0.25, "错误率连续 5 分钟超过 2.5% 时回滚。");

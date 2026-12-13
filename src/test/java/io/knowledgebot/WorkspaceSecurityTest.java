@@ -132,6 +132,33 @@ class WorkspaceSecurityTest {
     }
 
     @Test
+    void privateLibraryHasAnOwnerSpecificValidatorThatCoversTheArchive() throws Exception {
+        String path = "/api/workspaces/private/library";
+        var current = new ChromaStore.IndexedDocument("active", "在用.md", 1, 20, "now");
+        var old = new ChromaStore.IndexedDocument("archived", "归档.md", 1, 20, "then");
+        var before = new DocumentLibrary.Inventory(List.of(current), List.of(old), 30);
+        when(library.inventory("github-101")).thenReturn(before);
+        when(library.inventory("github-202")).thenReturn(new DocumentLibrary.Inventory(List.of(), List.of(), 30));
+
+        String tag = mvc.perform(get(path).with(github(101)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.active[0].id").value("active"))
+                .andExpect(jsonPath("$.archived[0].id").value("archived")).andExpect(jsonPath("$.limit").value(30))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, containsString("no-store")))
+                .andReturn().getResponse().getHeader(HttpHeaders.ETAG);
+        mvc.perform(get(path).with(github(101)).header(HttpHeaders.IF_NONE_MATCH, tag)).andExpect(status().isNotModified());
+        mvc.perform(get(path).with(github(202)).header(HttpHeaders.IF_NONE_MATCH, tag))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.archived").isEmpty())
+                .andExpect(header().string(HttpHeaders.ETAG, not(tag)));
+        mvc.perform(get(path).header(HttpHeaders.IF_NONE_MATCH, tag)).andExpect(status().isUnauthorized());
+        mvc.perform(get(path).with(github(202)).header("X-KB-Account", "101")).andExpect(status().isForbidden());
+
+        when(library.inventory("github-101")).thenReturn(new DocumentLibrary.Inventory(List.of(current), List.of(), 30));
+        mvc.perform(get(path).with(github(101)).header(HttpHeaders.IF_NONE_MATCH, tag))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.archived").isEmpty())
+                .andExpect(header().string(HttpHeaders.ETAG, not(tag)));
+    }
+
+    @Test
     void contentsHaveTheSameWorkspaceBoundaryAsDocumentListings() throws Exception {
         String id = "a".repeat(64);
         var content = new ChromaStore.DocumentContent(
