@@ -1,0 +1,7 @@
+services:
+  chroma:
+    networks: [storage, runtime_check]
+    ports: ["127.0.0.1::8000"]
+
+networks:
+  runtime_check:

@@ -24,6 +24,7 @@ const state = {
     selectionRequired: false, previousQuestions: [], uploadBatch: null, archiveVersion: 0
 };
 const indexingDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' });
+const pendingPassageKey = 'kb.pending-passage';
 
 function create(tag, className, text) {
     const node = document.createElement(tag);
@@ -90,7 +91,8 @@ async function requests(path, { allowNotModified = false, ...options } = {}) {
     if (response.ok || (allowNotModified && response.status === 304)) return response;
     const authorizationFailed = response.status === 401 || response.status === 403;
     if (authorizationFailed && privateRequest && state.scope === 'private' && state.session?.privateAccess) {
-        window.location.replace('/?workspace=private&auth=expired');
+        const link = parsePassageLink(location.hash);
+        window.location.replace('/?workspace=private&auth=expired' + (link?.scope === 'private' ? location.hash : ''));
     }
     const body = await response.json().catch(() => ({}));
     const generic = authorizationFailed
@@ -410,7 +412,50 @@ function selectWorkspace(scope) {
     const uploadSummary = scope === 'private' ? state.uploadBatch?.summary : null;
     libraryMessage(uploadSummary?.message ?? '', uploadSummary?.error ?? false);
     renderLibrary();
-    void loadDocuments();
+    return loadDocuments();
+}
+
+function parsePassageLink(hash) {
+    const match = /^#(demo|private)\/([a-f0-9]{64})\/([1-9][0-9]{0,2})$/.exec(hash);
+    if (!match || Number(match[3]) > 180) return null;
+    return { scope: match[1], id: match[2], part: Number(match[3]), hash: match[0] };
+}
+
+function passageLink(scope, id, part) {
+    return new URL(`/#${scope}/${id}/${part}`, location.origin).href;
+}
+
+function rememberPassageForLogin() {
+    try {
+        const link = parsePassageLink(location.hash);
+        if (link?.scope === 'private' && state.scope === 'private') {
+            sessionStorage.setItem(pendingPassageKey, location.hash);
+        } else {
+            sessionStorage.removeItem(pendingPassageKey);
+        }
+    } catch {
+        // The original link still works when storage is unavailable.
+    }
+}
+
+function pendingPassage() {
+    try {
+        const hash = sessionStorage.getItem(pendingPassageKey);
+        sessionStorage.removeItem(pendingPassageKey);
+        return parsePassageLink(hash);
+    } catch {
+        return null;
+    }
+}
+
+async function followPassageLink(link, listing) {
+    if (link.scope === 'demo' && !state.session.demoEnabled) {
+        libraryMessage('此部署未开启公开演示。', true);
+        return;
+    }
+    await listing;
+    if (state.scope !== link.scope || !visibleScope() || location.hash !== link.hash) return;
+    await openReader(link.id, '文档片段', link.part, byId('evidence-title'), { resolveArchive: link.scope === 'private' });
 }
 
 async function start() {
@@ -424,15 +469,24 @@ async function start() {
         byId('username').hidden = !username;
         byId('username').textContent = username ?? '';
         byId('model').textContent = model;
-        selectWorkspace(!demoEnabled || params.get('workspace') === 'private' ? 'private' : 'demo');
         const auth = params.get('auth');
+        const returning = params.has('auth') || params.get('workspace') === 'private';
+        const pending = returning ? pendingPassage() : null;
+        const link = parsePassageLink(location.hash) ?? pending;
+        const selected = !demoEnabled ? 'private' : link?.scope ?? (params.get('workspace') === 'private' ? 'private' : 'demo');
+        const listing = selectWorkspace(selected);
         if (auth === 'failed' || auth === 'expired') {
             const message = auth === 'failed' ? 'GitHub 登录未完成，或该账号尚未获得访问权限。'
                 : privateAccess ? '登录状态已刷新，请重试上一操作。' : '私有空间的登录已失效，请重新登录。';
             libraryMessage(message, !privateAccess);
             announce(message);
         }
-        if (params.has('auth') || params.has('workspace')) history.replaceState(null, '', '/');
+        if (link) {
+            history.replaceState(null, '', passageLink(link.scope, link.id, link.part));
+            await followPassageLink(link, listing);
+        } else if (params.has('auth') || params.has('workspace')) {
+            history.replaceState(null, '', '/');
+        }
     } catch (error) {
         libraryMessage(error.message, true);
         renderLibrary();
@@ -710,10 +764,10 @@ function closeReader(restoreFocus = false) {
     }
 }
 
-function openReader(id, title, part, origin, { source = null, archived = false } = {}) {
+function openReader(id, title, part, origin, { source = null, archived = false, resolveArchive = false } = {}) {
     closeReader();
     const reader = {
-        id, origin, archived, highlight: source?.match ? source : null, controller: null,
+        id, origin, archived, resolveArchive, highlight: source?.match ? source : null, controller: null,
         previous: null, next: null, chunks: 0, summary: '', retry: null
     };
     state.reader = reader;
@@ -765,10 +819,22 @@ async function loadReaderPage(reader, part, locate = false) {
     updateReaderControls(reader);
     ui.readerStatus.textContent = '正在读取文档片段…';
     try {
-        const collection = reader.archived ? 'documents/archived' : 'documents';
-        const response = await requests(endpoint(`${collection}/${reader.id}/content?part=${part}`), { signal: controller.signal });
+        const readPart = archived => {
+            const collection = archived ? 'documents/archived' : 'documents';
+            return requests(endpoint(`${collection}/${reader.id}/content?part=${part}`), { signal: controller.signal });
+        };
+        let archived = reader.archived;
+        let response;
+        try {
+            response = await readPart(archived);
+        } catch (error) {
+            if (error.status !== 404 || !reader.resolveArchive || state.reader !== reader) throw error;
+            archived = !archived;
+            response = await readPart(archived);
+        }
         const { document: loaded, passages } = await response.json();
         if (state.reader !== reader || reader.controller !== controller) return;
+        reader.archived = archived;
         const first = passages[0].part;
         const last = passages.at(-1).part;
         reader.chunks = loaded.chunks;
@@ -790,7 +856,11 @@ async function loadReaderPage(reader, part, locate = false) {
             );
             card.open = passage.part === (locate ? part : first);
             const hasHighlight = reader.highlight?.part === passage.part && reader.highlight.excerpt === passage.text;
-            card.append(summary, sourceExcerpt({ excerpt: passage.text, match: hasHighlight ? reader.highlight.match : null }));
+            const link = create('a', 'button small outline passage-link', '打开片段链接');
+            link.href = passageLink(state.scope, loaded.id, passage.part);
+            link.target = '_blank';
+            link.rel = 'noopener';
+            card.append(summary, sourceExcerpt({ excerpt: passage.text, match: hasHighlight ? reader.highlight.match : null }), link);
             cards.append(card);
         }
         byId('evidence').scrollTop = 0;
@@ -819,7 +889,7 @@ async function loadReaderPage(reader, part, locate = false) {
 function turnText(turn) {
     const searching = turn.mode !== 'answer';
     const references = turn.sources.filter(source => searching || turn.cited.includes(source.number))
-        .map(source => `[${source.number}] ${source.title}（${passageLocation(source)}）\n${source.excerpt}`);
+        .map(source => `[${source.number}] ${source.title}（${passageLocation(source)}）\n${source.excerpt}\n${passageLink(turn.workspace, source.documentId, source.part)}`);
     const heading = turn.pager && !turn.pager.nav.hidden ? `命中原文（第 ${turn.pager.index + 1} 页）` : '命中原文';
     const history = turn.previousQuestions.length ? ['前文问题', ...turn.previousQuestions, ''] : [];
     const answerHeading = turn.status.dataset.outcome === 'excerpt' ? '原文摘录' : '回答';
@@ -1144,6 +1214,13 @@ function retryableRequest(status) {
 
 byId('demo-tab').addEventListener('click', () => selectWorkspace('demo'));
 byId('private-tab').addEventListener('click', () => selectWorkspace('private'));
+for (const id of ['login', 'welcome-login']) byId(id).addEventListener('click', rememberPassageForLogin);
+window.addEventListener('hashchange', () => {
+    const link = parsePassageLink(location.hash);
+    if (!link || !state.session) return;
+    const listing = link.scope !== 'demo' || state.session.demoEnabled ? selectWorkspace(link.scope) : undefined;
+    void followPassageLink(link, listing);
+});
 byId('library-toggle').addEventListener('click', event => {
     const expanded = event.currentTarget.getAttribute('aria-expanded') !== 'true';
     event.currentTarget.setAttribute('aria-expanded', String(expanded));

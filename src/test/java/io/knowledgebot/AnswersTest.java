@@ -11,6 +11,8 @@ import java.util.stream.IntStream;
 import io.knowledgebot.Answers.Mode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.model.ChatResponse;
@@ -92,6 +94,7 @@ class AnswersTest {
         var preflights = new CountDownLatch(8);
         var modelStarted = new CountDownLatch(1);
         var modelReady = new CountDownLatch(1);
+        var vectorLookups = new CountDownLatch(8);
         var passage = new ChromaStore.Match("manual", "手册", "P1", 0, 1, "P1 在 10 分钟内确认。", 0.25);
         when(store.hasDocuments("github-101", scope)).thenAnswer(invocation -> {
             preflights.countDown();
@@ -104,7 +107,13 @@ class AnswersTest {
             }
             return new float[]{1f};
         });
-        when(store.query(eq("github-101"), eq(scope), any(float[].class), eq(4))).thenReturn(List.of(passage));
+        when(store.query(eq("github-101"), eq(scope), any(float[].class), eq(4))).thenAnswer(invocation -> {
+            vectorLookups.countDown();
+            if (!vectorLookups.await(4, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Shared embedding subscribers did not search concurrently");
+            }
+            return List.of(passage);
+        });
         when(store.indexVersion("github-101")).thenReturn("current");
         when(store.findTextPage("github-101", scope, TextSearch.exact("p1").storagePattern(), 0, 4))
                 .thenReturn(new ChromaStore.TextPage(List.of(passage), false));
@@ -453,6 +462,15 @@ class AnswersTest {
     }
 
     @Test
+    void aDifferentDurationIsNotMistakenForTheRecurringInterval() {
+        retrievedMatch(0.25, "每 30 分钟检查一次。工单必须在 130 分钟内处理完成。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"工单必须在 130 分钟内处理完成。\",\"citations\":[1]}")));
+        var result = events("工单什么时候处理完成？", List.of("doc"), Mode.ANSWER);
+        assertThat(result.getLast().data().toString()).contains("outcome=answered", "cited=[1]");
+    }
+
+    @Test
     void reversingTheDirectionOfADurationReturnsTheOriginalExcerpt() {
         retrievedMatch(0.25, "告警发出后 10 分钟内确认，然后通知负责人。");
         when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
@@ -470,6 +488,27 @@ class AnswersTest {
         var result = events();
         assertThat(result.get(result.size() - 2).data().toString()).contains("10 分钟内确认").doesNotContain("小时");
         assertThat(result.getLast().data().toString()).contains("outcome=excerpt", "cited=[1]");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"连续 5 分钟低于 2%", "连续 5 分钟达到 2%", "连续 5 分钟不超过 2%", "超过 2%"})
+    void changingTheComparisonOnAPercentageReturnsTheOriginalExcerpt(String comparison) {
+        retrievedMatch(0.25, "核心接口错误率连续 5 分钟超过 2% 时触发回滚。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"核心接口错误率" + comparison + "时触发回滚。\",\"citations\":[1]}")));
+        var result = events(new Answers.Request("何时触发回滚？", List.of("doc"), Mode.ANSWER, null, List.of(), false));
+        assertThat(result.getLast().data().toString()).contains("outcome=excerpt", "cited=[1]");
+        assertThat(result.get(result.size() - 2).data().toString()).contains("连续 5 分钟超过 2%");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"连续 5 分钟高于 ２％", ">2% 且持续 5 分钟"})
+    void anEquivalentPercentageComparisonCanStayInTheVerifiedAnswer(String comparison) {
+        retrievedMatch(0.25, "核心接口错误率连续 5 分钟超过 2% 时触发回滚。");
+        when(chat.stream(any(Prompt.class))).thenReturn(Flux.just(reply(
+                "{\"answer\":\"错误率" + comparison + "时触发回滚。\",\"citations\":[1]}")));
+        var result = events("何时触发回滚？", List.of("doc"), Mode.ANSWER);
+        assertThat(result.getLast().data().toString()).contains("outcome=answered", "cited=[1]");
     }
 
     @Test

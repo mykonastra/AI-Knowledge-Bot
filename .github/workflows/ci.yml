@@ -27,8 +27,10 @@ jobs:
           node --check check/lookup-load.mjs
           node --check check/evaluate.mjs
           node --check check/sse.mjs
+          node --check check/runtime.mjs
           bash -n deploy/backup.sh
           bash -n deploy/healthcheck.sh
       - run: |
           docker compose config --quiet
           KB_DOMAIN=knowledge.example.com docker compose -f compose.yml -f compose.production.yml config --quiet
+      - run: node check/runtime.mjs target/ai-knowledge-bot-*.jar

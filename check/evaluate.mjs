@@ -35,6 +35,10 @@ const cases = [
         sections: ['应用回滚条件'], highlight: '2%'
     },
     {
+        id: 'rollback-threshold', question: '发布后核心接口错误率满足什么条件时触发应用回滚？', documents: ['rollback'],
+        sections: ['应用回滚条件'], facts: [/(?:连续|持续)\s*[5５]\s*分钟/, /(?:超过|高于|大于|[>＞])\s*[2２]\s*[%％]/]
+    },
+    {
         id: 'case-insensitive-identifier', question: 'p1', mode: 'search',
         documents: ['release', 'incident'], sections: ['P1 故障响应'], highlight: 'P1'
     },

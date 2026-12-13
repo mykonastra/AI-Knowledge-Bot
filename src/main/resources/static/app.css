@@ -208,6 +208,7 @@ label.document-select { cursor: pointer; }
 .reader-retry { justify-self: start; }
 .evidence .reader-title { font-size: 17px; overflow-wrap: anywhere; }
 .reader-passage { scroll-margin-top: 12px; }
+.passage-link { margin-top: 8px; }
 .reader-passage[data-current] { border-color: #7899dd; background: #f0f5ff; }
 .reader-passage[data-current] .source-title { color: var(--deep); }
 dialog { color: var(--ink); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 20px 65px #15264038; padding: 22px; width: min(440px, 93vw); }
